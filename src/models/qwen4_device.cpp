@@ -473,6 +473,8 @@ struct RankState {
     DevMem moe_router_f16, moe_router_f32, moe_probs_f32, moe_topk_vals_f32;
     DevMem moe_topk_idx_i64, moe_topk_idx_i32, moe_sum_f32, moe_w_f32;
     DevMem moe_x_low, moe_x_high, moe_x_scale, moe_x_sum;
+    DevMem moe_gx_low, moe_gx_high, moe_gx_scale, moe_gx_sum;
+    DevMem moe_sorted_tok_i32, moe_inv_perm_i32, moe_group_ends_i64;
     DevMem moe_gu_out, moe_d_low, moe_d_high, moe_d_scale, moe_d_sum;
     DevMem moe_down_out_f16, moe_routed_f32, moe_weighted_f32,
         moe_routed_sum_f32, moe_routed_sum_f16;
@@ -491,6 +493,13 @@ struct RankState {
         host_ple_delta_h;
     std::vector<float> ple_stack_f, ple_key_f, ple_val_f, ple_delta_f;
     std::vector<float> ple_kp, ple_qn, ple_G, ple_N;
+    // Phase 14: host scratch for grouped W4A8 MoE prefill counting-sort
+    std::vector<int32_t> host_moe_topk_idx;
+    std::vector<int32_t> host_moe_sorted_tok;
+    std::vector<int32_t> host_moe_inv_perm;
+    std::vector<int64_t> host_moe_group_ends;
+    std::vector<int32_t> host_moe_counts;
+    std::vector<int32_t> host_moe_cursor;
 
     // Phase 4 ACLGraph / state snapshot
     std::vector<DevMem> gconv_snap, gdn_snap;
@@ -2075,6 +2084,20 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
         Araw(rs.moe_x_high, (K / 2u) * M2);
         A32(rs.moe_x_scale, (K / 128u) * 8u * M2);
         A32(rs.moe_x_sum, (K / 128u) * 8u * M2);
+        // Phase 14: grouped W4A8 MoE prefill scratch (up to tk * M2 routes)
+        Araw(rs.moe_gx_low, tk * (K / 2u) * M2);
+        Araw(rs.moe_gx_high, tk * (K / 2u) * M2);
+        A32(rs.moe_gx_scale, tk * (K / 128u) * 8u * M2);
+        A32(rs.moe_gx_sum, tk * (K / 128u) * 8u * M2);
+        Araw(rs.moe_sorted_tok_i32, tk * M2 * 4u);
+        Araw(rs.moe_inv_perm_i32, tk * M2 * 4u);
+        Araw(rs.moe_group_ends_i64, E * 8u);
+        rs.host_moe_topk_idx.resize(tk * M2);
+        rs.host_moe_sorted_tok.resize(tk * M2);
+        rs.host_moe_inv_perm.resize(tk * M2);
+        rs.host_moe_group_ends.resize(E);
+        rs.host_moe_counts.resize(E);
+        rs.host_moe_cursor.resize(E);
         A16(rs.moe_gu_out, tk * Ngu * M2);
         Araw(rs.moe_d_low, tk * Wml / 2u * M2);
         Araw(rs.moe_d_high, tk * Wml / 2u * M2);
@@ -3878,12 +3901,126 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
     if (!op_cast(st, ws, rs.moe_sgin_sig_f32.ptr(), ACL_FLOAT, rs.moe_sgin_sig_f16.ptr(),
                  ACL_FLOAT16, {Tb, 16}))
         return fail(rs, "moe cast sgin sig T");
-    if (!op_w4a8_pack(st, ws, x, rs.moe_x_low.ptr(), rs.moe_x_high.ptr(),
-                      rs.moe_x_scale.ptr(), rs.moe_x_sum.ptr(), Tb, Hn))
-        return fail(rs, "w4a8_pack(x T)");
+    static const bool kMoeGroupedPrefill = []() {
+        const char* e = std::getenv("PROTO_MOE_GROUPED_PREFILL");
+        return !(e && e[0] == '0');
+    }();
+    static const int kMoeGroupedMinRows = []() {
+        const char* e = std::getenv("PROTO_MOE_GROUPED_MIN_ROWS");
+        if (e && *e) {
+            int v = std::atoi(e);
+            if (v > 0) return v;
+        }
+        return 33;
+    }();
+    const int R_tot = Tb * tk;
+    const bool use_grouped =
+        kMoeGroupedPrefill && Tb >= kMoeGroupedMinRows && R_tot <= 5120 && (Wml >= 256);
+
+    if (use_grouped) {
+        // Phase 14: eager multi-row prefill grouped MoE path.
+        // D2H topk_idx (~<=8 KB), O(R_tot+E) host counting-sort by expert id,
+        // H2D sorted_tok / inv_perm / group_ends, then 1 grouped gate_up +
+        // 1 grouped down launch per layer (reading each expert weight once).
+        if (aclrtMemcpyAsync(rs.host_moe_topk_idx.data(),
+                             static_cast<size_t>(R_tot) * sizeof(int32_t),
+                             rs.moe_topk_idx_i32.ptr(),
+                             static_cast<size_t>(R_tot) * sizeof(int32_t),
+                             ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS ||
+            aclrtSynchronizeStream(st) != ACL_SUCCESS) {
+            return fail(rs, "moe grouped d2h topk");
+        }
+        std::fill(rs.host_moe_counts.begin(), rs.host_moe_counts.end(), 0);
+        for (int i = 0; i < R_tot; ++i) {
+            int e = rs.host_moe_topk_idx[static_cast<size_t>(i)];
+            if (e < 0 || e >= E) e = 0;
+            rs.host_moe_counts[static_cast<size_t>(e)]++;
+        }
+        int64_t acc = 0;
+        for (int e = 0; e < E; ++e) {
+            rs.host_moe_cursor[static_cast<size_t>(e)] = static_cast<int32_t>(acc);
+            acc += rs.host_moe_counts[static_cast<size_t>(e)];
+            rs.host_moe_group_ends[static_cast<size_t>(e)] = acc;
+        }
+        for (int i = 0; i < R_tot; ++i) {
+            int e = rs.host_moe_topk_idx[static_cast<size_t>(i)];
+            if (e < 0 || e >= E) e = 0;
+            const int dst = rs.host_moe_cursor[static_cast<size_t>(e)]++;
+            rs.host_moe_sorted_tok[static_cast<size_t>(dst)] = i / tk;
+            rs.host_moe_inv_perm[static_cast<size_t>(i)] = dst;
+        }
+        if (aclrtMemcpyAsync(rs.moe_sorted_tok_i32.ptr(),
+                             static_cast<size_t>(R_tot) * sizeof(int32_t),
+                             rs.host_moe_sorted_tok.data(),
+                             static_cast<size_t>(R_tot) * sizeof(int32_t),
+                             ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS ||
+            aclrtMemcpyAsync(rs.moe_inv_perm_i32.ptr(),
+                             static_cast<size_t>(R_tot) * sizeof(int32_t),
+                             rs.host_moe_inv_perm.data(),
+                             static_cast<size_t>(R_tot) * sizeof(int32_t),
+                             ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS ||
+            aclrtMemcpyAsync(rs.moe_group_ends_i64.ptr(),
+                             static_cast<size_t>(E) * sizeof(int64_t),
+                             rs.host_moe_group_ends.data(),
+                             static_cast<size_t>(E) * sizeof(int64_t),
+                             ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS) {
+            return fail(rs, "moe grouped h2d meta");
+        }
+        // Reuse moe_routed_f32 (tk*Hn*M2*4 bytes) as temporary x_g_f16 [R_tot, Hn].
+        if (!op_index_select_rows(st, ws, x, Tb, Hn, ACL_FLOAT16,
+                                  rs.moe_sorted_tok_i32.ptr(), R_tot,
+                                  rs.moe_routed_f32.ptr()))
+            return fail(rs, "moe grouped gather x");
+        if (!op_w4a8_pack(st, ws, rs.moe_routed_f32.ptr(), rs.moe_gx_low.ptr(),
+                          rs.moe_gx_high.ptr(), rs.moe_gx_scale.ptr(), rs.moe_gx_sum.ptr(),
+                          R_tot, Hn))
+            return fail(rs, "w4a8_pack(x grouped)");
+    } else {
+        if (!op_w4a8_pack(st, ws, x, rs.moe_x_low.ptr(), rs.moe_x_high.ptr(),
+                          rs.moe_x_scale.ptr(), rs.moe_x_sum.ptr(), Tb, Hn))
+            return fail(rs, "w4a8_pack(x T)");
+    }
     prof_mark(rs, st, 20, pprev);  // moe routed pack
     for (int sc = 0; sc < nchunks; ++sc) {
         MoeDevW& mw = rs.moe[static_cast<size_t>(L) * nchunks + sc];
+        if (use_grouped) {
+            if (!op_w4a8_int4_matmul_grouped(
+                    st, ws, rs.moe_gx_low.ptr(), rs.moe_gx_high.ptr(),
+                    rs.moe_gx_scale.ptr(), rs.moe_gx_sum.ptr(), mw.codes_gu.ptr(),
+                    mw.scale_gu.ptr(), mw.offset_gu.ptr(), mw.wsum_gu.ptr(),
+                    rs.moe_group_ends_i64.ptr(), rs.moe_gu_out.ptr(), R_tot, E, Ngu, Hn))
+                return fail(rs, "w4a8 grouped gate_up T");
+            // SwiGLU + pack for R_tot > 128 (swiglu_pack kernel limit is 128 rows).
+            // Reuse moe_down_out_f16 (tk*Hn*M2*2 bytes) for silu_buf and act_buf.
+            void* silu_buf = rs.moe_down_out_f16.ptr();
+            void* act_buf = off16(rs.moe_down_out_f16.ptr(),
+                                  static_cast<int64_t>(R_tot) * Wml);
+            if (!op_silu_v(st, ws,
+                           nd_strided(rs.moe_gu_out.ptr(), {R_tot, Wml}, {2 * Wml, 1},
+                                      {R_tot, 2 * Wml}, 0),
+                           nd_dense(silu_buf, {R_tot, Wml}), ACL_FLOAT16))
+                return fail(rs, "moe grouped silu T");
+            if (!op_mul_v(st, ws, nd_dense(silu_buf, {R_tot, Wml}),
+                          nd_strided(rs.moe_gu_out.ptr(), {R_tot, Wml}, {2 * Wml, 1},
+                                     {R_tot, 2 * Wml}, Wml),
+                          nd_dense(act_buf, {R_tot, Wml}), ACL_FLOAT16))
+                return fail(rs, "moe grouped mul T");
+            if (!op_w4a8_pack(st, ws, act_buf, rs.moe_d_low.ptr(), rs.moe_d_high.ptr(),
+                              rs.moe_d_scale.ptr(), rs.moe_d_sum.ptr(), R_tot, Wml))
+                return fail(rs, "w4a8_pack(mid grouped)");
+            // Reuse moe_routed_f32 as temporary dn_grouped_f16 [R_tot, Hn], then
+            // unpermute back into moe_down_out_f16 [Tb, tk, Hn].
+            if (!op_w4a8_int4_matmul_grouped(
+                    st, ws, rs.moe_d_low.ptr(), rs.moe_d_high.ptr(),
+                    rs.moe_d_scale.ptr(), rs.moe_d_sum.ptr(), mw.codes_dn.ptr(),
+                    mw.scale_dn.ptr(), mw.offset_dn.ptr(), mw.wsum_dn.ptr(),
+                    rs.moe_group_ends_i64.ptr(), rs.moe_routed_f32.ptr(), R_tot, E, Hn, Wml))
+                return fail(rs, "w4a8 grouped down T");
+            if (!op_index_select_rows(st, ws, rs.moe_routed_f32.ptr(), R_tot, Hn,
+                                      ACL_FLOAT16, rs.moe_inv_perm_i32.ptr(), R_tot,
+                                      rs.moe_down_out_f16.ptr()))
+                return fail(rs, "moe grouped unpermute T");
+        } else {
         // Phase 7: the routed W4A8 Cube kernel requires out_rows <= 128
         // (rows_tk = mc*tk <= 128 -> mc <= 16 rows for topk=8). Tb <= 16 runs
         // one chunk with the original full-batch shape (bit-identical op
@@ -3924,6 +4061,7 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
                     off16(rs.moe_down_out_f16.ptr(), dout_off), rows_tk_c, rows_tk_c, E,
                     Hn, Wml))
                 return fail(rs, "w4a8 routed down T");
+        }
         }
         prof_mark(rs, st, 20, pprev);  // moe routed gate_up/swiglu/down
         if (!op_cast(st, ws, rs.moe_down_out_f16.ptr(), ACL_FLOAT16, rs.moe_routed_f32.ptr(),
