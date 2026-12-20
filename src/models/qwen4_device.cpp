@@ -401,6 +401,8 @@ struct RankState {
     DevMem gconv_idx_slot_i32;  // staged int32 [kMaxBatch] slot per row (conv cache idx)
     DevMem gdn_sidx_slot_i32;   // staged int32 [kMaxBatch] slot per row (GDN state idx)
     DevMem gdn_seq_ones_i32;    // constant int32 [kMaxBatch] {1,...} actual seq lens
+    DevMem gdn_seq_chunk_i32;   // constant int32 [9, kMaxBatch] row k={k,...} (row 0=zeros)
+    DevMem gdn_sidx_chunk_i32;  // staged int32 [2, kMaxBatch] slot idx for cs_max & rem chunks
     DevMem zero_pad;            // zero-filled scratch (>= largest per-slot state slice)
 
     // Phase 7 generic row-batch scratch (slot-major rows r = g*S + t):
@@ -667,6 +669,7 @@ struct DeviceQwen4Executor::Impl {
     std::vector<int> slot_seq_len;
     std::vector<std::vector<int>> slot_seq_ids;
     std::vector<int32_t> gconv_idx_host, gdn_sidx_host;  // [kMaxBatch]
+    std::vector<int32_t> gdn_sidx_chunk_host;            // [2 * kMaxBatch]
     // Phase 7 generic row-batch staging.
     std::vector<int32_t> kv_gather_idx_host;  // [nkv_local * slots]
     std::vector<int32_t> kv_gather_idx_win_host;  // [nkv_local * slots * max_seq]
@@ -820,6 +823,7 @@ struct DeviceQwen4Executor::Impl {
             slot_seq_ids.assign(static_cast<size_t>(slots), {});
             gconv_idx_host.assign(static_cast<size_t>(kMaxBatch), 0);
             gdn_sidx_host.assign(static_cast<size_t>(kMaxBatch), 0);
+            gdn_sidx_chunk_host.assign(static_cast<size_t>(2 * kMaxBatch), 0);
             group_slots_host.assign(static_cast<size_t>(kMaxBatch), 0);
             setup_geometry();
             detect_mtp();
@@ -1416,6 +1420,15 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
             !rs.gdn_sidx_slot_i32.alloc(static_cast<size_t>(kMaxBatch) * 4u) ||
             !rs.gdn_sidx_slot_i32.copy_h2d(ones, static_cast<size_t>(kMaxBatch) * 4u))
             throw std::runtime_error("multi-slot index alloc failed");
+        std::vector<int32_t> seq_chunk(static_cast<size_t>(9 * kMaxBatch), 0);
+        for (int k = 0; k <= 8; ++k) {
+            for (int i = 0; i < kMaxBatch; ++i)
+                seq_chunk[static_cast<size_t>(k * kMaxBatch + i)] = k;
+        }
+        if (!rs.gdn_seq_chunk_i32.alloc(seq_chunk.size() * 4u) ||
+            !rs.gdn_seq_chunk_i32.copy_h2d(seq_chunk.data(), seq_chunk.size() * 4u) ||
+            !rs.gdn_sidx_chunk_i32.alloc(static_cast<size_t>(2 * kMaxBatch) * 4u))
+            throw std::runtime_error("gdn chunk index alloc failed");
     }
 
     // --- per-layer weights ---------------------------------------------------
@@ -2417,96 +2430,188 @@ bool DeviceQwen4Executor::Impl::gdn_forward_T(RankState& rs, int r, int gidx, vo
     const int Nqkv = 2 * kd_l + 2 * vd_l;
     if (!matmul_run(rs, st, ws, gw.qkvz, x, rs.gdn_qkvz_out.ptr(), Tb)) return false;
     if (!matmul_run(rs, st, ws, gw.ba, x, rs.gdn_ba_out.ptr(), Tb)) return false;
+    static const bool kVecTBody = []() {
+        const char* e = std::getenv("PROTO_VEC_T_BODY");
+        return !(e && e[0] == '0');
+    }();
+    const int64_t Tb64 = Tb;
     // compact the first C_conv_l channels of each token into contiguous [Tb, C]
-    for (int t = 0; t < Tb; ++t) {
-        if (!op_muls(st, ws, off16(rs.gdn_qkvz_out.ptr(), static_cast<int64_t>(t) * Nqkv),
-                     1.0f, off16(rs.gdn_conv_in.ptr(), static_cast<int64_t>(t) * Cc),
-                     {Cc}, ACL_FLOAT16))
-            return fail(rs, "gdn conv input compact T");
-    }
-    // Run conv + recurrent GDN as T sequential T=1 primitives per token: the
-    // 310P T=2 recurrent kernel rounds the intermediate state slightly
-    // differently from two T=1 calls, so per-token T=1 keeps the batched body
-    // bit-identical to the sequential path (dense matmuls stay M=Tb).
-    for (int t = 0; t < Tb; ++t) {
-        if (!op_causal_conv1d_v310_decode(
-                st, ws, off16(rs.gdn_conv_in.ptr(), static_cast<int64_t>(t) * Cc),
-                gw.conv_w.ptr(), nullptr, rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
-                rs.conv_idx_i32.ptr(),
-                off16(rs.gdn_conv_out.ptr(), static_cast<int64_t>(t) * Cc), 1, Cc, 4,
-                rs.slots))
-            return fail(rs, "causal_conv1d_v310 T");
-        if (t < Tb - 1 && Tb >= 2 && Tb <= 8) {
-            // preserve post-token-t conv state for keep=(t+1) rollback
-            if (!op_muls(st, ws, rs.gconv_state[static_cast<size_t>(gidx)].ptr(), 1.0f,
-                         off16(rs.alt_gconv[static_cast<size_t>(gidx)].ptr(),
-                               static_cast<int64_t>(t) * 4 * Cc),
-                         {4, Cc}, ACL_FLOAT16))
-                return fail(rs, "alt conv state copy");
+    if (kVecTBody && Tb > 1) {
+        if (!op_muls_v(st, ws,
+                       nd_strided(rs.gdn_qkvz_out.ptr(), {Tb64, Cc}, {Nqkv, 1}, {Tb64, Nqkv}, 0),
+                       1.0f, nd_dense(rs.gdn_conv_in.ptr(), {Tb64, Cc}), ACL_FLOAT16))
+            return fail(rs, "gdn conv input compact T vec");
+    } else {
+        for (int t = 0; t < Tb; ++t) {
+            if (!op_muls(st, ws, off16(rs.gdn_qkvz_out.ptr(), static_cast<int64_t>(t) * Nqkv),
+                         1.0f, off16(rs.gdn_conv_in.ptr(), static_cast<int64_t>(t) * Cc),
+                         {Cc}, ACL_FLOAT16))
+                return fail(rs, "gdn conv input compact T");
         }
     }
-    // compact q/k/v (conv outputs) and z (qkvz projection) per token
-    for (int t = 0; t < Tb; ++t) {
-        const int64_t coff = static_cast<int64_t>(t) * Cc;
-        if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff), 1.0f,
-                     off16(rs.gdn_bq.ptr(), static_cast<int64_t>(t) * kd_l), {kd_l},
-                     ACL_FLOAT16))
-            return fail(rs, "gdn compact q T");
-        if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff + kd_l), 1.0f,
-                     off16(rs.gdn_bk.ptr(), static_cast<int64_t>(t) * kd_l), {kd_l},
-                     ACL_FLOAT16))
-            return fail(rs, "gdn compact k T");
-        if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff + 2 * kd_l), 1.0f,
-                     off16(rs.gdn_bv.ptr(), static_cast<int64_t>(t) * vd_l), {vd_l},
-                     ACL_FLOAT16))
-            return fail(rs, "gdn compact v T");
-        if (!op_muls(st, ws,
-                     off16(rs.gdn_qkvz_out.ptr(),
-                           static_cast<int64_t>(t) * Nqkv + 2 * kd_l + vd_l),
-                     1.0f, off16(rs.gdn_bz.ptr(), static_cast<int64_t>(t) * vd_l), {vd_l},
-                     ACL_FLOAT16))
-            return fail(rs, "gdn compact z T");
+    // Run conv + recurrent GDN: for verify (2<=Tb<=8) keep per-token conv to
+    // capture alt_gconv rollback snapshots; for eager prefill (Tb>8) run one
+    // multi-token causal_conv1d launch.
+    if (kVecTBody && Tb > 8) {
+        if (!op_causal_conv1d_v310(st, ws, rs.gdn_conv_in.ptr(), gw.conv_w.ptr(), nullptr,
+                                   rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
+                                   rs.conv_idx_i32.ptr(), rs.gdn_conv_out.ptr(), 1, Tb, Cc, 4,
+                                   rs.slots, /*state_len=*/4, 1, -1))
+            return fail(rs, "causal_conv1d_v310 T vec");
+    } else {
+        for (int t = 0; t < Tb; ++t) {
+            if (!op_causal_conv1d_v310_decode(
+                    st, ws, off16(rs.gdn_conv_in.ptr(), static_cast<int64_t>(t) * Cc),
+                    gw.conv_w.ptr(), nullptr, rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
+                    rs.conv_idx_i32.ptr(),
+                    off16(rs.gdn_conv_out.ptr(), static_cast<int64_t>(t) * Cc), 1, Cc, 4,
+                    rs.slots))
+                return fail(rs, "causal_conv1d_v310 T");
+            if (t < Tb - 1 && Tb >= 2 && Tb <= 8) {
+                // preserve post-token-t conv state for keep=(t+1) rollback
+                if (!op_muls(st, ws, rs.gconv_state[static_cast<size_t>(gidx)].ptr(), 1.0f,
+                             off16(rs.alt_gconv[static_cast<size_t>(gidx)].ptr(),
+                                   static_cast<int64_t>(t) * 4 * Cc),
+                             {4, Cc}, ACL_FLOAT16))
+                    return fail(rs, "alt conv state copy");
+            }
+        }
     }
-    for (int t = 0; t < Tb; ++t) {
-        if (!rmsnorm_run(rs, st, ws,
-                         off16(rs.gdn_bq.ptr(), static_cast<int64_t>(t) * kd_l),
-                         rs.gdn_l2_gamma.ptr(),
-                         off16(rs.gdn_l2q.ptr(), static_cast<int64_t>(t) * kd_l), nk_l, dh,
-                         1e-6 / static_cast<double>(dh)))
+    // compact q/k/v (conv outputs) and z (qkvz projection), l2 norm, and g/beta
+    if (kVecTBody && Tb > 1) {
+        if (!op_muls_v(st, ws,
+                       nd_strided(rs.gdn_conv_out.ptr(), {Tb64, kd_l}, {Cc, 1}, {Tb64, Cc}, 0),
+                       1.0f, nd_dense(rs.gdn_bq.ptr(), {Tb64, kd_l}), ACL_FLOAT16) ||
+            !op_muls_v(st, ws,
+                       nd_strided(rs.gdn_conv_out.ptr(), {Tb64, kd_l}, {Cc, 1}, {Tb64, Cc}, kd_l),
+                       1.0f, nd_dense(rs.gdn_bk.ptr(), {Tb64, kd_l}), ACL_FLOAT16) ||
+            !op_muls_v(st, ws,
+                       nd_strided(rs.gdn_conv_out.ptr(), {Tb64, vd_l}, {Cc, 1}, {Tb64, Cc},
+                                  2 * kd_l),
+                       1.0f, nd_dense(rs.gdn_bv.ptr(), {Tb64, vd_l}), ACL_FLOAT16) ||
+            !op_muls_v(st, ws,
+                       nd_strided(rs.gdn_qkvz_out.ptr(), {Tb64, vd_l}, {Nqkv, 1}, {Tb64, Nqkv},
+                                  2 * kd_l + vd_l),
+                       1.0f, nd_dense(rs.gdn_bz.ptr(), {Tb64, vd_l}), ACL_FLOAT16))
+            return fail(rs, "gdn compact qkvz T vec");
+        if (!rmsnorm_run(rs, st, ws, rs.gdn_bq.ptr(), rs.gdn_l2_gamma.ptr(), rs.gdn_l2q.ptr(),
+                         Tb64 * nk_l, dh, 1e-6 / static_cast<double>(dh)))
             return false;
-        if (!rmsnorm_run(rs, st, ws,
-                         off16(rs.gdn_bk.ptr(), static_cast<int64_t>(t) * kd_l),
-                         rs.gdn_l2_gamma.ptr(),
-                         off16(rs.gdn_l2k.ptr(), static_cast<int64_t>(t) * kd_l), nk_l, dh,
-                         1e-6 / static_cast<double>(dh)))
+        if (!rmsnorm_run(rs, st, ws, rs.gdn_bk.ptr(), rs.gdn_l2_gamma.ptr(), rs.gdn_l2k.ptr(),
+                         Tb64 * nk_l, dh, 1e-6 / static_cast<double>(dh)))
             return false;
-    }
-    // g/beta per token (ba_out rows are [Tb, 2*nv_l]: [b | a])
-    for (int t = 0; t < Tb; ++t) {
-        const int64_t boff = static_cast<int64_t>(t) * 2 * nv_l;
-        const int64_t goff = static_cast<int64_t>(t) * nv_l;
-        if (!op_cast(st, ws, off16(rs.gdn_ba_out.ptr(), boff + nv_l), ACL_FLOAT16,
-                     off32(rs.gate_a_f32.ptr(), goff), ACL_FLOAT, {nv_l}))
-            return fail(rs, "op_cast(gdn a T)");
-        if (!op_add(st, ws, off32(rs.gate_a_f32.ptr(), goff), gw.dt_bias.ptr(),
-                    off32(rs.gate_b_f32.ptr(), goff), {nv_l}, ACL_FLOAT))
-            return fail(rs, "op_add(gdn dt T)");
-        if (!op_softplus(st, ws, off32(rs.gate_b_f32.ptr(), goff),
-                         off32(rs.gate_c_f32.ptr(), goff), {nv_l}, ACL_FLOAT))
-            return fail(rs, "op_softplus(gdn T)");
-        if (!op_mul(st, ws, off32(rs.gate_c_f32.ptr(), goff), gw.ssm_a.ptr(),
-                    off32(rs.gate_d_f32.ptr(), goff), {nv_l}, {nv_l}, {nv_l}, ACL_FLOAT))
-            return fail(rs, "op_mul(gdn ssm_a T)");
-        if (!op_cast(st, ws, off16(rs.gdn_ba_out.ptr(), boff), ACL_FLOAT16,
-                     off32(rs.gate_a_f32.ptr(), goff), ACL_FLOAT, {nv_l}))
-            return fail(rs, "op_cast(gdn b T)");
-        if (!op_sigmoid(st, ws, off32(rs.gate_a_f32.ptr(), goff),
+        if (!op_cast_v(st, ws,
+                       nd_strided(rs.gdn_ba_out.ptr(), {Tb64, nv_l}, {2 * nv_l, 1},
+                                  {Tb64, 2 * nv_l}, nv_l),
+                       ACL_FLOAT16, nd_dense(rs.gate_a_f32.ptr(), {Tb64, nv_l}), ACL_FLOAT) ||
+            !op_add_v(st, ws, nd_dense(rs.gate_a_f32.ptr(), {Tb64, nv_l}),
+                      nd_dense(gw.dt_bias.ptr(), {1, nv_l}),
+                      nd_dense(rs.gate_b_f32.ptr(), {Tb64, nv_l}), ACL_FLOAT) ||
+            !op_softplus(st, ws, rs.gate_b_f32.ptr(), rs.gate_c_f32.ptr(), {Tb64, nv_l},
+                         ACL_FLOAT) ||
+            !op_mul_v(st, ws, nd_dense(rs.gate_c_f32.ptr(), {Tb64, nv_l}),
+                      nd_dense(gw.ssm_a.ptr(), {1, nv_l}),
+                      nd_dense(rs.gate_d_f32.ptr(), {Tb64, nv_l}), ACL_FLOAT) ||
+            !op_cast_v(st, ws,
+                       nd_strided(rs.gdn_ba_out.ptr(), {Tb64, nv_l}, {2 * nv_l, 1},
+                                  {Tb64, 2 * nv_l}, 0),
+                       ACL_FLOAT16, nd_dense(rs.gate_a_f32.ptr(), {Tb64, nv_l}), ACL_FLOAT) ||
+            !op_sigmoid_v(st, ws, nd_dense(rs.gate_a_f32.ptr(), {Tb64, nv_l}),
+                          nd_dense(rs.gate_b_f32.ptr(), {Tb64, nv_l}), ACL_FLOAT) ||
+            !op_cast_v(st, ws, nd_dense(rs.gate_b_f32.ptr(), {Tb64, nv_l}), ACL_FLOAT,
+                       nd_dense(rs.gate_beta_f16.ptr(), {Tb64, nv_l}), ACL_FLOAT16))
+            return fail(rs, "gdn gate T vec");
+    } else {
+        for (int t = 0; t < Tb; ++t) {
+            const int64_t coff = static_cast<int64_t>(t) * Cc;
+            if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff), 1.0f,
+                         off16(rs.gdn_bq.ptr(), static_cast<int64_t>(t) * kd_l), {kd_l},
+                         ACL_FLOAT16))
+                return fail(rs, "gdn compact q T");
+            if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff + kd_l), 1.0f,
+                         off16(rs.gdn_bk.ptr(), static_cast<int64_t>(t) * kd_l), {kd_l},
+                         ACL_FLOAT16))
+                return fail(rs, "gdn compact k T");
+            if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff + 2 * kd_l), 1.0f,
+                         off16(rs.gdn_bv.ptr(), static_cast<int64_t>(t) * vd_l), {vd_l},
+                         ACL_FLOAT16))
+                return fail(rs, "gdn compact v T");
+            if (!op_muls(st, ws,
+                         off16(rs.gdn_qkvz_out.ptr(),
+                               static_cast<int64_t>(t) * Nqkv + 2 * kd_l + vd_l),
+                         1.0f, off16(rs.gdn_bz.ptr(), static_cast<int64_t>(t) * vd_l), {vd_l},
+                         ACL_FLOAT16))
+                return fail(rs, "gdn compact z T");
+        }
+        for (int t = 0; t < Tb; ++t) {
+            if (!rmsnorm_run(rs, st, ws,
+                             off16(rs.gdn_bq.ptr(), static_cast<int64_t>(t) * kd_l),
+                             rs.gdn_l2_gamma.ptr(),
+                             off16(rs.gdn_l2q.ptr(), static_cast<int64_t>(t) * kd_l), nk_l, dh,
+                             1e-6 / static_cast<double>(dh)))
+                return false;
+            if (!rmsnorm_run(rs, st, ws,
+                             off16(rs.gdn_bk.ptr(), static_cast<int64_t>(t) * kd_l),
+                             rs.gdn_l2_gamma.ptr(),
+                             off16(rs.gdn_l2k.ptr(), static_cast<int64_t>(t) * kd_l), nk_l, dh,
+                             1e-6 / static_cast<double>(dh)))
+                return false;
+        }
+        // g/beta per token (ba_out rows are [Tb, 2*nv_l]: [b | a])
+        for (int t = 0; t < Tb; ++t) {
+            const int64_t boff = static_cast<int64_t>(t) * 2 * nv_l;
+            const int64_t goff = static_cast<int64_t>(t) * nv_l;
+            if (!op_cast(st, ws, off16(rs.gdn_ba_out.ptr(), boff + nv_l), ACL_FLOAT16,
+                         off32(rs.gate_a_f32.ptr(), goff), ACL_FLOAT, {nv_l}))
+                return fail(rs, "op_cast(gdn a T)");
+            if (!op_add(st, ws, off32(rs.gate_a_f32.ptr(), goff), gw.dt_bias.ptr(),
                         off32(rs.gate_b_f32.ptr(), goff), {nv_l}, ACL_FLOAT))
-            return fail(rs, "op_sigmoid(gdn b T)");
-        if (!op_cast(st, ws, off32(rs.gate_b_f32.ptr(), goff), ACL_FLOAT,
-                     off16(rs.gate_beta_f16.ptr(), goff), ACL_FLOAT16, {nv_l}))
-            return fail(rs, "op_cast(gdn beta T)");
+                return fail(rs, "op_add(gdn dt T)");
+            if (!op_softplus(st, ws, off32(rs.gate_b_f32.ptr(), goff),
+                             off32(rs.gate_c_f32.ptr(), goff), {nv_l}, ACL_FLOAT))
+                return fail(rs, "op_softplus(gdn T)");
+            if (!op_mul(st, ws, off32(rs.gate_c_f32.ptr(), goff), gw.ssm_a.ptr(),
+                        off32(rs.gate_d_f32.ptr(), goff), {nv_l}, {nv_l}, {nv_l}, ACL_FLOAT))
+                return fail(rs, "op_mul(gdn ssm_a T)");
+            if (!op_cast(st, ws, off16(rs.gdn_ba_out.ptr(), boff), ACL_FLOAT16,
+                         off32(rs.gate_a_f32.ptr(), goff), ACL_FLOAT, {nv_l}))
+                return fail(rs, "op_cast(gdn b T)");
+            if (!op_sigmoid(st, ws, off32(rs.gate_a_f32.ptr(), goff),
+                            off32(rs.gate_b_f32.ptr(), goff), {nv_l}, ACL_FLOAT))
+                return fail(rs, "op_sigmoid(gdn b T)");
+            if (!op_cast(st, ws, off32(rs.gate_b_f32.ptr(), goff), ACL_FLOAT,
+                         off16(rs.gate_beta_f16.ptr(), goff), ACL_FLOAT16, {nv_l}))
+                return fail(rs, "op_cast(gdn beta T)");
+        }
     }
+    static const int kGdnPrefillChunk = []() {
+        const char* e = std::getenv("PROTO_GDN_PREFILL_CHUNK");
+        if (e && *e) {
+            int v = std::atoi(e);
+            return std::max(1, std::min(8, v));
+        }
+        return 8;
+    }();
+    if (kVecTBody && Tb > 8 && kGdnPrefillChunk > 1) {
+        // Phase 15B: multi-token chunked GDN recurrent for eager c=1 prefill
+        // (MAX_MTP=8 in RecurrentGatedDeltaRuleV310). Row 0 of gdn_seq_chunk_i32
+        // is all zeros (slot 0); row cs is {cs,...}.
+        for (int t0 = 0; t0 < Tb; t0 += kGdnPrefillChunk) {
+            const int cs = std::min(kGdnPrefillChunk, Tb - t0);
+            if (!op_recurrent_gdn_v310(
+                    st, ws, off16(rs.gdn_l2q.ptr(), static_cast<int64_t>(t0) * kd_l),
+                    off16(rs.gdn_l2k.ptr(), static_cast<int64_t>(t0) * kd_l),
+                    off16(rs.gdn_bv.ptr(), static_cast<int64_t>(t0) * vd_l),
+                    off16(rs.gate_beta_f16.ptr(), static_cast<int64_t>(t0) * nv_l),
+                    rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                    off32(rs.gdn_seq_chunk_i32.ptr(), static_cast<int64_t>(cs) * kMaxBatch),
+                    rs.gdn_seq_chunk_i32.ptr(),
+                    off32(rs.gate_d_f32.ptr(), static_cast<int64_t>(t0) * nv_l), nullptr,
+                    off16(rs.gdn_o_out.ptr(), static_cast<int64_t>(t0) * vd_l), cs, nk_l,
+                    nv_l, dh, rs.slots, 1, 1.0f / std::sqrt(static_cast<float>(dh))))
+                return fail(rs, "recurrent_gdn_v310 T chunk");
+        }
+    } else {
     for (int t = 0; t < Tb; ++t) {
         if (!op_recurrent_gdn_v310(
                 st, ws, off16(rs.gdn_l2q.ptr(), static_cast<int64_t>(t) * kd_l),
@@ -2528,13 +2633,20 @@ bool DeviceQwen4Executor::Impl::gdn_forward_T(RankState& rs, int r, int gidx, vo
                 return fail(rs, "alt gdn state copy");
         }
     }
-    for (int t = 0; t < Tb; ++t) {
-        if (!rmsnorm_run(rs, st, ws,
-                         off16(rs.gdn_o_out.ptr(), static_cast<int64_t>(t) * vd_l),
-                         gw.ssm_norm.ptr(),
-                         off16(rs.gdn_rn.ptr(), static_cast<int64_t>(t) * vd_l), nv_l, dh,
-                         rms_eps))
+    }
+    if (kVecTBody && Tb > 1) {
+        if (!rmsnorm_run(rs, st, ws, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(), rs.gdn_rn.ptr(),
+                         Tb64 * nv_l, dh, rms_eps))
             return false;
+    } else {
+        for (int t = 0; t < Tb; ++t) {
+            if (!rmsnorm_run(rs, st, ws,
+                             off16(rs.gdn_o_out.ptr(), static_cast<int64_t>(t) * vd_l),
+                             gw.ssm_norm.ptr(),
+                             off16(rs.gdn_rn.ptr(), static_cast<int64_t>(t) * vd_l), nv_l, dh,
+                             rms_eps))
+                return false;
+        }
     }
     if (!op_sigmoid(st, ws, rs.gdn_bz.ptr(), rs.gdn_zsig.ptr(), {Tb * vd_l}, ACL_FLOAT16))
         return fail(rs, "op_sigmoid(gdn z T)");
@@ -2703,43 +2815,84 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const Q
     const int nq_l = rs.nq_l, nkv_l = rs.nkv_l, hd = rs.hd_q, Gq = rs.G_q;
     const int qdim_l = rs.qdim_l, kvdim_l = rs.kvdim_l, Nqkv = rs.qkv_rows;
     if (!matmul_run(rs, st, ws, qw.qkv, x, rs.qkv_out.ptr(), Tb)) return false;
-    for (int t = 0; t < Tb; ++t) {
-        const int64_t qoff = static_cast<int64_t>(t) * qdim_l;
-        const int64_t koff = static_cast<int64_t>(t) * kvdim_l;
-        if (!rmsnorm_run(rs, st, ws,
-                         off16(rs.qkv_out.ptr(), static_cast<int64_t>(t) * Nqkv),
-                         qw.q_norm.ptr(), off16(rs.q_norm_b.ptr(), qoff), nq_l, hd, rms_eps))
-            return false;
-        if (!rmsnorm_run(rs, st, ws,
-                         off16(rs.qkv_out.ptr(),
-                               static_cast<int64_t>(t) * Nqkv + 2 * qdim_l),
-                         qw.k_norm.ptr(), off16(rs.k_norm_b.ptr(), koff), nkv_l, hd, rms_eps))
-            return false;
-        void* rope_t = off16(rs.rope_mat.ptr(),
-                             static_cast<int64_t>(t) * hd * hd);
-        if (!op_bmm(st, ws, off16(rs.q_norm_b.ptr(), qoff), rope_t,
-                    off16(rs.q_rope_b.ptr(), qoff), 1, nq_l, hd, hd, false, ACL_FLOAT16))
-            return fail(rs, "bmm(rope q T)");
-        if (!op_bmm(st, ws, off16(rs.k_norm_b.ptr(), koff), rope_t,
-                    off16(rs.k_rope_b.ptr(), koff), 1, nkv_l, hd, hd, false, ACL_FLOAT16))
-            return fail(rs, "bmm(rope k T)");
-    }
+    static const bool kVecTBody = []() {
+        const char* e = std::getenv("PROTO_VEC_T_BODY");
+        return !(e && e[0] == '0');
+    }();
+    const int64_t Tb64 = Tb;
     const std::vector<int64_t> kv_var_dims = {nkv_l, rs.slots, max_seq, hd};
-    const std::vector<int64_t> kv_idx_dims = {nkv_l, 3};
-    const std::vector<int64_t> kv_upd_dims = {nkv_l, hd};
-    for (int t = 0; t < Tb; ++t) {
-        uint8_t* idx_t = static_cast<uint8_t*>(rs.kv_idx_i32.ptr()) +
-                         static_cast<size_t>(t) * static_cast<size_t>(nkv_l) * 3u * 4u;
-        if (!op_scatter_nd_update_fp16(st, ws, kvk.ptr(), kv_var_dims, idx_t, kv_idx_dims,
-                                       off16(rs.k_rope_b.ptr(), static_cast<int64_t>(t) * kvdim_l),
-                                       kv_upd_dims))
-            return fail(rs, "scatter kv k T");
-        if (!op_scatter_nd_update_fp16(
-                st, ws, kvv.ptr(), kv_var_dims, idx_t, kv_idx_dims,
-                off16(rs.qkv_out.ptr(),
-                      static_cast<int64_t>(t) * Nqkv + 2 * qdim_l + kvdim_l),
-                kv_upd_dims))
-            return fail(rs, "scatter kv v T");
+    if (kVecTBody && Tb > 1) {
+        if (!op_muls_v(st, ws,
+                       nd_strided(rs.qkv_out.ptr(), {Tb64, qdim_l}, {Nqkv, 1}, {Tb64, Nqkv}, 0),
+                       1.0f, nd_dense(rs.q_norm_in.ptr(), {Tb64, qdim_l}), ACL_FLOAT16) ||
+            !op_muls_v(st, ws,
+                       nd_strided(rs.qkv_out.ptr(), {Tb64, kvdim_l}, {Nqkv, 1}, {Tb64, Nqkv},
+                                  2 * qdim_l),
+                       1.0f, nd_dense(rs.k_norm_in.ptr(), {Tb64, kvdim_l}), ACL_FLOAT16))
+            return fail(rs, "qsa compact qk T vec");
+        if (!rmsnorm_run(rs, st, ws, rs.q_norm_in.ptr(), qw.q_norm.ptr(), rs.q_norm_b.ptr(),
+                         Tb64 * nq_l, hd, rms_eps))
+            return false;
+        if (!rmsnorm_run(rs, st, ws, rs.k_norm_in.ptr(), qw.k_norm.ptr(), rs.k_norm_b.ptr(),
+                         Tb64 * nkv_l, hd, rms_eps))
+            return false;
+        if (!op_bmm(st, ws, rs.q_norm_b.ptr(), rs.rope_mat.ptr(), rs.q_rope_b.ptr(), Tb, nq_l,
+                    hd, hd, false, ACL_FLOAT16))
+            return fail(rs, "bmm(rope q T vec)");
+        if (!op_bmm(st, ws, rs.k_norm_b.ptr(), rs.rope_mat.ptr(), rs.k_rope_b.ptr(), Tb, nkv_l,
+                    hd, hd, false, ACL_FLOAT16))
+            return fail(rs, "bmm(rope k T vec)");
+        if (!op_scatter_nd_update_fp16(st, ws, kvk.ptr(), kv_var_dims, rs.kv_idx_i32.ptr(),
+                                       {Tb64 * nkv_l, 3}, rs.k_rope_b.ptr(),
+                                       {Tb64 * nkv_l, hd}))
+            return fail(rs, "scatter kv k T vec");
+        if (!op_muls_v(st, ws,
+                       nd_strided(rs.qkv_out.ptr(), {Tb64, kvdim_l}, {Nqkv, 1}, {Tb64, Nqkv},
+                                  2 * qdim_l + kvdim_l),
+                       1.0f, nd_dense(rs.v_scatter_b.ptr(), {Tb64, kvdim_l}), ACL_FLOAT16))
+            return fail(rs, "qsa compact v T vec");
+        if (!op_scatter_nd_update_fp16(st, ws, kvv.ptr(), kv_var_dims, rs.kv_idx_i32.ptr(),
+                                       {Tb64 * nkv_l, 3}, rs.v_scatter_b.ptr(),
+                                       {Tb64 * nkv_l, hd}))
+            return fail(rs, "scatter kv v T vec");
+    } else {
+        for (int t = 0; t < Tb; ++t) {
+            const int64_t qoff = static_cast<int64_t>(t) * qdim_l;
+            const int64_t koff = static_cast<int64_t>(t) * kvdim_l;
+            if (!rmsnorm_run(rs, st, ws,
+                             off16(rs.qkv_out.ptr(), static_cast<int64_t>(t) * Nqkv),
+                             qw.q_norm.ptr(), off16(rs.q_norm_b.ptr(), qoff), nq_l, hd, rms_eps))
+                return false;
+            if (!rmsnorm_run(rs, st, ws,
+                             off16(rs.qkv_out.ptr(),
+                                   static_cast<int64_t>(t) * Nqkv + 2 * qdim_l),
+                             qw.k_norm.ptr(), off16(rs.k_norm_b.ptr(), koff), nkv_l, hd, rms_eps))
+                return false;
+            void* rope_t = off16(rs.rope_mat.ptr(),
+                                 static_cast<int64_t>(t) * hd * hd);
+            if (!op_bmm(st, ws, off16(rs.q_norm_b.ptr(), qoff), rope_t,
+                        off16(rs.q_rope_b.ptr(), qoff), 1, nq_l, hd, hd, false, ACL_FLOAT16))
+                return fail(rs, "bmm(rope q T)");
+            if (!op_bmm(st, ws, off16(rs.k_norm_b.ptr(), koff), rope_t,
+                        off16(rs.k_rope_b.ptr(), koff), 1, nkv_l, hd, hd, false, ACL_FLOAT16))
+                return fail(rs, "bmm(rope k T)");
+        }
+        const std::vector<int64_t> kv_idx_dims = {nkv_l, 3};
+        const std::vector<int64_t> kv_upd_dims = {nkv_l, hd};
+        for (int t = 0; t < Tb; ++t) {
+            uint8_t* idx_t = static_cast<uint8_t*>(rs.kv_idx_i32.ptr()) +
+                             static_cast<size_t>(t) * static_cast<size_t>(nkv_l) * 3u * 4u;
+            if (!op_scatter_nd_update_fp16(
+                    st, ws, kvk.ptr(), kv_var_dims, idx_t, kv_idx_dims,
+                    off16(rs.k_rope_b.ptr(), static_cast<int64_t>(t) * kvdim_l), kv_upd_dims))
+                return fail(rs, "scatter kv k T");
+            if (!op_scatter_nd_update_fp16(
+                    st, ws, kvv.ptr(), kv_var_dims, idx_t, kv_idx_dims,
+                    off16(rs.qkv_out.ptr(),
+                          static_cast<int64_t>(t) * Nqkv + 2 * qdim_l + kvdim_l),
+                    kv_upd_dims))
+                return fail(rs, "scatter kv v T");
+        }
     }
     const int S = Sm_eff;
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
@@ -2806,18 +2959,29 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const Q
             }
         }
     }
-    for (int t = 0; t < Tb; ++t) {
-        const int64_t qoff = static_cast<int64_t>(t) * qdim_l;
-        if (!op_sigmoid(st, ws,
-                        off16(rs.qkv_out.ptr(),
-                              static_cast<int64_t>(t) * Nqkv + qdim_l),
-                        off16(rs.qsa_gate_sig.ptr(), qoff), {nq_l, hd}, ACL_FLOAT16))
-            return fail(rs, "op_sigmoid(qsa gate T)");
-        if (!op_mul(st, ws, off16(rs.attn_b.ptr(), qoff),
-                    off16(rs.qsa_gate_sig.ptr(), qoff),
-                    off16(rs.attn_gated.ptr(), qoff), {nq_l, hd}, {nq_l, hd}, {nq_l, hd},
-                    ACL_FLOAT16))
-            return fail(rs, "op_mul(qsa gate T)");
+    if (kVecTBody && Tb > 1) {
+        if (!op_sigmoid_v(st, ws,
+                          nd_strided(rs.qkv_out.ptr(), {Tb64, qdim_l}, {Nqkv, 1}, {Tb64, Nqkv},
+                                     qdim_l),
+                          nd_dense(rs.qsa_gate_sig.ptr(), {Tb64, qdim_l}), ACL_FLOAT16))
+            return fail(rs, "op_sigmoid(qsa gate T vec)");
+        if (!op_mul(st, ws, rs.attn_b.ptr(), rs.qsa_gate_sig.ptr(), rs.attn_gated.ptr(),
+                    {Tb64, qdim_l}, {Tb64, qdim_l}, {Tb64, qdim_l}, ACL_FLOAT16))
+            return fail(rs, "op_mul(qsa gate T vec)");
+    } else {
+        for (int t = 0; t < Tb; ++t) {
+            const int64_t qoff = static_cast<int64_t>(t) * qdim_l;
+            if (!op_sigmoid(st, ws,
+                            off16(rs.qkv_out.ptr(),
+                                  static_cast<int64_t>(t) * Nqkv + qdim_l),
+                            off16(rs.qsa_gate_sig.ptr(), qoff), {nq_l, hd}, ACL_FLOAT16))
+                return fail(rs, "op_sigmoid(qsa gate T)");
+            if (!op_mul(st, ws, off16(rs.attn_b.ptr(), qoff),
+                        off16(rs.qsa_gate_sig.ptr(), qoff),
+                        off16(rs.attn_gated.ptr(), qoff), {nq_l, hd}, {nq_l, hd}, {nq_l, hd},
+                        ACL_FLOAT16))
+                return fail(rs, "op_mul(qsa gate T)");
+        }
     }
     if (!matmul_run(rs, st, ws, qw.o_proj, rs.attn_gated.ptr(), rs.y_send.ptr(), Tb))
         return false;
@@ -5340,6 +5504,14 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
     // recurrent: advance the delta-rule state token by token (t = 0..steps-1)
     // so each launch matches a single T=1 call bit for bit (multi-token single
     // launches round the intermediate state differently on 310P).
+    static const int kGdnPrefillChunkRows = []() {
+        const char* e = std::getenv("PROTO_GDN_PREFILL_CHUNK");
+        if (e && *e) {
+            int v = std::atoi(e);
+            return std::max(1, std::min(8, v));
+        }
+        return 8;
+    }();
     if (steps == 1) {
         // Slot-major rows == group order; step-major index t=0 also == slot_g.
         if (!op_recurrent_gdn_v310(
@@ -5348,6 +5520,138 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                 rs.gdn_seq_ones_i32.ptr(), rs.gdn_sidx_slot_i32.ptr(), rs.gate_d_f32.ptr(),
                 nullptr, rs.gdn_o_out.ptr(), G, nk_l, nv_l, dh, rs.slots, G, inv_sqrt_dh))
             return fail(rs, "recurrent_gdn_v310 rows S1");
+    } else if (!alt_mode && kGdnPrefillChunkRows > 1 && G == 1) {
+        // Phase 15B: chunked multi-token GDN recurrent for G=1 prefill (up to 8 tokens/launch).
+        int32_t* sidx = static_cast<int32_t*>(rs.gdn_sidx_slot_i32.ptr());
+        for (int t0 = 0; t0 < steps; t0 += kGdnPrefillChunkRows) {
+            const int cs = std::min(kGdnPrefillChunkRows, steps - t0);
+            if (!op_recurrent_gdn_v310(
+                    st, ws, off16(rs.gdn_l2q.ptr(), static_cast<int64_t>(t0) * kd_l),
+                    off16(rs.gdn_l2k.ptr(), static_cast<int64_t>(t0) * kd_l),
+                    off16(rs.gdn_bv.ptr(), static_cast<int64_t>(t0) * vd_l),
+                    off16(rs.gate_beta_f16.ptr(), static_cast<int64_t>(t0) * nv_l),
+                    rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                    off32(rs.gdn_seq_chunk_i32.ptr(), static_cast<int64_t>(cs) * kMaxBatch),
+                    sidx, off32(rs.gate_d_f32.ptr(), static_cast<int64_t>(t0) * nv_l), nullptr,
+                    off16(rs.gdn_o_out.ptr(), static_cast<int64_t>(t0) * vd_l), cs, nk_l, nv_l,
+                    dh, rs.slots, 1, inv_sqrt_dh))
+                return fail(rs, "recurrent_gdn_v310 rows G1 chunk");
+        }
+    } else if (!alt_mode && kGdnPrefillChunkRows > 1 && G > 1) {
+        // Phase 15B: chunked multi-token GDN recurrent for multi-slot prefill.
+        // Processes up to kGdnPrefillChunkRows (8) tokens per group in 1 launch,
+        // keeping GDN state on-chip across the chunk (~8x less state HBM traffic).
+        // When steps <= chunk, [G, steps, D] is already contiguous (0 copies).
+        // Otherwise, 1 pre-loop 4D transpose packs all n_full full chunks at once
+        // ([G, n_full, cs, D] -> [n_full, G, cs, D]), avoiding per-chunk copies.
+        const int64_t G64 = G, S64 = steps;
+        if (steps <= kGdnPrefillChunkRows) {
+            void* sidx_ptr = (steps == kGdnPrefillChunkRows)
+                                 ? rs.gdn_sidx_chunk_i32.ptr()
+                                 : off32(rs.gdn_sidx_chunk_i32.ptr(), kMaxBatch);
+            if (!op_recurrent_gdn_v310(
+                    st, ws, rs.gdn_l2q.ptr(), rs.gdn_l2k.ptr(), rs.gdn_bv.ptr(),
+                    rs.gate_beta_f16.ptr(), rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                    off32(rs.gdn_seq_chunk_i32.ptr(), S64 * kMaxBatch), sidx_ptr,
+                    rs.gate_d_f32.ptr(), nullptr, rs.gdn_o_out.ptr(), G64 * S64, nk_l, nv_l, dh,
+                    rs.slots, G, inv_sqrt_dh))
+                return fail(rs, "recurrent_gdn_v310 rows GM single chunk");
+        } else {
+            const int cs_full = kGdnPrefillChunkRows;
+            const int n_full = steps / cs_full;
+            const int rem = steps % cs_full;
+            const int64_t nf64 = n_full, cf64 = cs_full;
+            const int64_t Tchunk = G64 * cf64;
+            if (!op_muls_v(st, ws,
+                           nd_strided(rs.gdn_l2q.ptr(), {nf64, G64, cf64, kd_l},
+                                      {cf64 * kd_l, S64 * kd_l, kd_l, 1}, {G64, S64, kd_l}, 0),
+                           1.0f, nd_dense(rs.gdn_bq.ptr(), {nf64, G64, cf64, kd_l}),
+                           ACL_FLOAT16) ||
+                !op_muls_v(st, ws,
+                           nd_strided(rs.gdn_l2k.ptr(), {nf64, G64, cf64, kd_l},
+                                      {cf64 * kd_l, S64 * kd_l, kd_l, 1}, {G64, S64, kd_l}, 0),
+                           1.0f, nd_dense(rs.gdn_bk.ptr(), {nf64, G64, cf64, kd_l}),
+                           ACL_FLOAT16) ||
+                !op_muls_v(st, ws,
+                           nd_strided(rs.gdn_bv.ptr(), {nf64, G64, cf64, vd_l},
+                                      {cf64 * vd_l, S64 * vd_l, vd_l, 1}, {G64, S64, vd_l}, 0),
+                           1.0f, nd_dense(rs.gdn_rn.ptr(), {nf64, G64, cf64, vd_l}),
+                           ACL_FLOAT16) ||
+                !op_muls_v(st, ws,
+                           nd_strided(rs.gate_beta_f16.ptr(), {nf64, G64, cf64, nv_l},
+                                      {cf64 * nv_l, S64 * nv_l, nv_l, 1}, {G64, S64, nv_l}, 0),
+                           1.0f, nd_dense(rs.gate_b_f32.ptr(), {nf64, G64, cf64, nv_l}),
+                           ACL_FLOAT16) ||
+                !op_muls_v(st, ws,
+                           nd_strided(rs.gate_d_f32.ptr(), {nf64, G64, cf64, nv_l},
+                                      {cf64 * nv_l, S64 * nv_l, nv_l, 1}, {G64, S64, nv_l}, 0),
+                           1.0f, nd_dense(rs.gate_c_f32.ptr(), {nf64, G64, cf64, nv_l}),
+                           ACL_FLOAT))
+                return fail(rs, "gdn chunk 4d pack in rows");
+            for (int c = 0; c < n_full; ++c) {
+                const int64_t roff = static_cast<int64_t>(c) * Tchunk;
+                if (!op_recurrent_gdn_v310(
+                        st, ws, off16(rs.gdn_bq.ptr(), roff * kd_l),
+                        off16(rs.gdn_bk.ptr(), roff * kd_l), off16(rs.gdn_rn.ptr(), roff * vd_l),
+                        off16(rs.gate_b_f32.ptr(), roff * nv_l),
+                        rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                        off32(rs.gdn_seq_chunk_i32.ptr(), cf64 * kMaxBatch),
+                        rs.gdn_sidx_chunk_i32.ptr(), off32(rs.gate_c_f32.ptr(), roff * nv_l),
+                        nullptr, off16(rs.gdn_zsig.ptr(), roff * vd_l), Tchunk, nk_l, nv_l, dh,
+                        rs.slots, G, inv_sqrt_dh))
+                    return fail(rs, "recurrent_gdn_v310 rows GM full chunk");
+            }
+            if (!op_muls_v(st, ws, nd_dense(rs.gdn_zsig.ptr(), {nf64, G64, cf64, vd_l}), 1.0f,
+                           nd_strided(rs.gdn_o_out.ptr(), {nf64, G64, cf64, vd_l},
+                                      {cf64 * vd_l, S64 * vd_l, vd_l, 1}, {G64, S64, vd_l}, 0),
+                           ACL_FLOAT16))
+                return fail(rs, "gdn chunk 4d unpack out rows");
+            if (rem > 0) {
+                const int t0 = n_full * cs_full;
+                const int64_t r64 = rem;
+                const int64_t Trem = G64 * r64;
+                if (!op_muls_v(st, ws,
+                               nd_strided(rs.gdn_l2q.ptr(), {G64, r64, kd_l},
+                                          {S64 * kd_l, kd_l, 1}, {G64, S64, kd_l},
+                                          static_cast<int64_t>(t0) * kd_l),
+                               1.0f, nd_dense(rs.gdn_bq.ptr(), {G64, r64, kd_l}), ACL_FLOAT16) ||
+                    !op_muls_v(st, ws,
+                               nd_strided(rs.gdn_l2k.ptr(), {G64, r64, kd_l},
+                                          {S64 * kd_l, kd_l, 1}, {G64, S64, kd_l},
+                                          static_cast<int64_t>(t0) * kd_l),
+                               1.0f, nd_dense(rs.gdn_bk.ptr(), {G64, r64, kd_l}), ACL_FLOAT16) ||
+                    !op_muls_v(st, ws,
+                               nd_strided(rs.gdn_bv.ptr(), {G64, r64, vd_l},
+                                          {S64 * vd_l, vd_l, 1}, {G64, S64, vd_l},
+                                          static_cast<int64_t>(t0) * vd_l),
+                               1.0f, nd_dense(rs.gdn_rn.ptr(), {G64, r64, vd_l}), ACL_FLOAT16) ||
+                    !op_muls_v(st, ws,
+                               nd_strided(rs.gate_beta_f16.ptr(), {G64, r64, nv_l},
+                                          {S64 * nv_l, nv_l, 1}, {G64, S64, nv_l},
+                                          static_cast<int64_t>(t0) * nv_l),
+                               1.0f, nd_dense(rs.gate_b_f32.ptr(), {G64, r64, nv_l}),
+                               ACL_FLOAT16) ||
+                    !op_muls_v(st, ws,
+                               nd_strided(rs.gate_d_f32.ptr(), {G64, r64, nv_l},
+                                          {S64 * nv_l, nv_l, 1}, {G64, S64, nv_l},
+                                          static_cast<int64_t>(t0) * nv_l),
+                               1.0f, nd_dense(rs.gate_c_f32.ptr(), {G64, r64, nv_l}), ACL_FLOAT))
+                    return fail(rs, "gdn chunk rem compact in rows");
+                if (!op_recurrent_gdn_v310(
+                        st, ws, rs.gdn_bq.ptr(), rs.gdn_bk.ptr(), rs.gdn_rn.ptr(),
+                        rs.gate_b_f32.ptr(), rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                        off32(rs.gdn_seq_chunk_i32.ptr(), r64 * kMaxBatch),
+                        off32(rs.gdn_sidx_chunk_i32.ptr(), kMaxBatch), rs.gate_c_f32.ptr(), nullptr,
+                        rs.gdn_zsig.ptr(), Trem, nk_l, nv_l, dh, rs.slots, G, inv_sqrt_dh))
+                    return fail(rs, "recurrent_gdn_v310 rows GM rem chunk");
+                if (!op_muls_v(st, ws, nd_dense(rs.gdn_zsig.ptr(), {G64, r64, vd_l}), 1.0f,
+                               nd_strided(rs.gdn_o_out.ptr(), {G64, r64, vd_l},
+                                          {S64 * vd_l, vd_l, 1}, {G64, S64, vd_l},
+                                          static_cast<int64_t>(t0) * vd_l),
+                               ACL_FLOAT16))
+                    return fail(rs, "gdn chunk rem writeback out rows");
+            }
+        }
     } else if (G == 1) {
         // Single group: slot-major row r == t == step-major index t*1+0.
         int32_t* sidx = static_cast<int32_t*>(rs.gdn_sidx_slot_i32.ptr());
@@ -5808,6 +6112,19 @@ bool DeviceQwen4Executor::Impl::w4a8_full_body_rows(RankState& rs, int r, int G,
             return false;
     }
     prof_mark(rs, st, 5, prev);
+    if (rs.profile && r == 0 && !alt_mode) {
+        char buf[512];
+        std::snprintf(
+            buf, sizeof(buf),
+            "profile_rows G=%d steps=%d R=%d ops=%llu | hc=%.1f gdn=%.1f(conv=%.1f prep=%.1f rec=%.1f) "
+            "qsa=%.1f(dn=%.1f kv=%.1f att=%.1f) ple=%.1f moe=%.1f(rt=%.1f rd=%.1f sh=%.1f cb=%.1f) head=%.1f",
+            G, steps, R,
+            static_cast<unsigned long long>(g_op_launches - rs.prof_op_start),
+            rs.prof[0], rs.prof[1], rs.prof[14], rs.prof[16], rs.prof[15],
+            rs.prof[2], rs.prof[11], rs.prof[12], rs.prof[13], rs.prof[3],
+            rs.prof[6], rs.prof[18], rs.prof[20], rs.prof[19], rs.prof[21], rs.prof[5]);
+        LOG_INFO(std::string("qwen4_device: ") + buf);
+    }
     return true;
 }
 
@@ -5858,6 +6175,24 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
             const int step_idx = t * G + g;
             gconv_idx_host[static_cast<size_t>(step_idx)] = slot;
             gdn_sidx_host[static_cast<size_t>(step_idx)] = slot;
+        }
+    }
+    // Phase 15B: chunk-major slot index rows for multi-token GDN prefill.
+    {
+        static const int kGdnChunk = []() {
+            const char* e = std::getenv("PROTO_GDN_PREFILL_CHUNK");
+            if (e && *e) return std::max(1, std::min(8, std::atoi(e)));
+            return 8;
+        }();
+        if (kGdnChunk > 1 && steps > 1 && G > 1) {
+            const int rem = steps % kGdnChunk;
+            for (int g = 0; g < G; ++g) {
+                const int slot = slotv[static_cast<size_t>(g)];
+                for (int k = 0; k < kGdnChunk; ++k)
+                    gdn_sidx_chunk_host[static_cast<size_t>(g * kGdnChunk + k)] = slot;
+                for (int k = 0; k < rem; ++k)
+                    gdn_sidx_chunk_host[static_cast<size_t>(kMaxBatch + g * rem + k)] = slot;
+            }
         }
     }
     if (need_ple && ple_enabled) {
@@ -6073,6 +6408,9 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
                                                   static_cast<size_t>(R) * 4u, st) ||
             !rs.gdn_sidx_slot_i32.copy_h2d_async(gdn_sidx_host.data(),
                                                  static_cast<size_t>(R) * 4u, st) ||
+            (!alt_mode && steps > 1 && G > 1 &&
+             !rs.gdn_sidx_chunk_i32.copy_h2d_async(gdn_sidx_chunk_host.data(),
+                                                   static_cast<size_t>(2 * kMaxBatch) * 4u, st)) ||
             !kv_idx_ok) {
             fail(rs, "rows staging h2d");
             return;
