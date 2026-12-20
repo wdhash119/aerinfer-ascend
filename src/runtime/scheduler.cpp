@@ -144,9 +144,11 @@ struct Scheduler::Impl {
     // Synthetic dummy positions stay bounded (the device KV cache is max_seq
     // deep); a dummy slot is reset once its next position would reach the cap.
     int dummy_cap_ = 1024;
-    int prefill_chunk = 32;  // PROTO_PREFILL_CHUNK (1..32)
+    int prefill_chunk = 32;  // PROTO_PREFILL_CHUNK (1..64)
+    bool batch_prefill_ = true;  // Phase 10B: batch multi-slot prefill (PROTO_BATCH_PREFILL=0|1)
     int pair_max_g_ = 8;     // Phase 10: max groups per verify wave (PROTO_PAIR_MAX_G, 4 or 8)
     bool pair_g2_ = true;    // Phase 10: allow pair-2 graph for G_real<=2 (PROTO_PAIR_G2=0|1)
+    int single_spec_k_ = 2;  // Phase 10C: c=1 spec K (PROTO_SINGLE_SPEC_K, 1 or 2)
     bool trace = false;      // PROTO_SCHED_TRACE=1
     int prefill_cursor = 0;  // round-robin cursor over slots for prefill chunks
 
@@ -213,9 +215,10 @@ struct Scheduler::Impl {
     std::vector<float> paste_mprev_;   // [G*W]
     std::vector<float> paste_sh_;
     std::vector<float> paste_mo_;
-    // c=1 fast path (slot-0 T=2 argmax + batched MTP argmax/kv-only) output buffers.
+    // c=1 fast path (slot-0 T=2/3 argmax + batched MTP argmax/kv-only) output buffers.
     std::vector<float> fast_sh_;
     std::vector<float> fast_multi_;
+    std::vector<float> fast_multi2_;
     std::vector<float> fast_logits_;
     std::vector<float> fast_vmulti_;
     std::vector<int> fast_draft_argmax_;
@@ -249,12 +252,16 @@ struct Scheduler::Impl {
 
         prefill_chunk = parse_int_env("PROTO_PREFILL_CHUNK", 32);
         if (prefill_chunk < 1) prefill_chunk = 1;
-        if (prefill_chunk > 32) prefill_chunk = 32;
+        if (prefill_chunk > 64) prefill_chunk = 64;
+        batch_prefill_ = (parse_int_env("PROTO_BATCH_PREFILL", 1) != 0);
         pair_max_g_ = parse_int_env("PROTO_PAIR_MAX_G", 8);
         if (pair_max_g_ > 8) pair_max_g_ = 8;
         if (pair_max_g_ < 4) pair_max_g_ = 4;
         if (pair_max_g_ > nslots) pair_max_g_ = nslots;
         pair_g2_ = (parse_int_env("PROTO_PAIR_G2", 1) != 0);
+        single_spec_k_ = parse_int_env("PROTO_SINGLE_SPEC_K", 2);
+        if (single_spec_k_ < 1) single_spec_k_ = 1;
+        if (single_spec_k_ > 2) single_spec_k_ = 2;
         {
             int cap_pos = parse_int_env("PROTO_DUMMY_CAP", 1024);
             if (cap_pos < 4) cap_pos = 1024;
@@ -265,9 +272,9 @@ struct Scheduler::Impl {
         trace = env_is_one("PROTO_SCHED_TRACE");
 
         // Reserve persistent buffers once (steady-state waves never allocate).
-        prefill_toks_.reserve(32);
-        prefill_pos_.reserve(32);
-        one_slot_.reserve(1);
+        prefill_toks_.reserve(256);
+        prefill_pos_.reserve(256);
+        one_slot_.reserve(8);
         warm_slots_.reserve(8);
         warm_toks_.reserve(8);
         warm_pos_.reserve(8);
@@ -307,7 +314,8 @@ struct Scheduler::Impl {
         paste_mo_.reserve(static_cast<size_t>(8) * W_);
         fast_sh_.reserve(H_);
         fast_multi_.reserve(W_);
-        fast_vmulti_.reserve(static_cast<size_t>(2) * W_);
+        fast_multi2_.reserve(W_);
+        fast_vmulti_.reserve(static_cast<size_t>(3) * W_);
         sample_lg_.reserve(vocab_);
 
         spec_mode_ = (spec_tokens == 1) && ex.mtp_available();
@@ -676,7 +684,7 @@ struct Scheduler::Impl {
         return handle_token(r, tok_id);
     }
 
-    // --- prefill: one chunk per request per iteration ----------------------
+    // --- prefill: batched multi-slot or one chunk per request --------------
     void prefill_round() {
         std::vector<Req*> waiting;
         waiting.reserve(active.size());
@@ -688,18 +696,147 @@ struct Scheduler::Impl {
         if (waiting.empty()) return;
         std::sort(waiting.begin(), waiting.end(),
                   [](const Req* a, const Req* b) { return a->slot < b->slot; });
-        // Round-robin slot order: start at prefill_cursor, wrap around.
-        Req* last = nullptr;
+        // Build round-robin ordered list starting at prefill_cursor.
+        std::vector<Req*> ordered;
+        ordered.reserve(waiting.size());
         for (int pass = 0; pass < 2; ++pass) {
             for (Req* r : waiting) {
                 const bool first = (r->slot >= prefill_cursor);
                 if ((pass == 0) != first) continue;
-                if (r->finished || r->prefill_finished) continue;
-                advance_prefill_chunk(*r);
-                last = r;
+                ordered.push_back(r);
             }
         }
+        if (batch_prefill_ && ordered.size() >= 2) {
+            advance_prefill_batch(ordered);
+            return;
+        }
+        Req* last = nullptr;
+        for (Req* r : ordered) {
+            if (r->finished || r->prefill_finished) continue;
+            advance_prefill_chunk(*r);
+            last = r;
+        }
         if (last) prefill_cursor = (last->slot + 1) % nslots;
+    }
+
+    void finish_prefill_req(Req& r, std::vector<float>&& last_logits) {
+        r.prefill_finished = true;
+        if (r.should_abort && r.should_abort()) {
+            mark_abort(r);
+            release_prompt_multi(r);
+            return;
+        }
+        const int tok_id = sample_token(r, std::move(last_logits));
+        const bool done = handle_token(r, tok_id);
+        if (done) {
+            release_prompt_multi(r);
+            return;
+        }
+        if (r.spec_eligible) {
+            const int P = r.prompt_len;
+            const size_t W = static_cast<size_t>(W_);
+            if (static_cast<int>(r.prompt_multi.size()) != P * static_cast<int>(W)) {
+                throw std::runtime_error("scheduler: prompt_multi size mismatch at prefill end");
+            }
+            r.spec_active = true;
+            r.spec_warmed = false;
+            r.spec_pos = P;
+            r.spec_first_token = tok_id;
+            r.spec_anchor.resize(W);
+            std::memcpy(r.spec_anchor.data(),
+                        r.prompt_multi.data() + static_cast<size_t>(P - 1) * W,
+                        W * sizeof(float));
+            if (trace) {
+                LOG_INFO("sched trace: prefill complete spec req=" + std::to_string(r.id) +
+                         " slot=" + std::to_string(r.slot) + " u=" + std::to_string(tok_id) +
+                         " pos=" + std::to_string(r.spec_pos) + " warmed=0");
+            }
+        } else {
+            r.feed_token = tok_id;
+            r.feed_pos = r.prompt_len;
+        }
+    }
+
+    void advance_prefill_batch(const std::vector<Req*>& ordered) {
+        std::vector<Req*> grp;
+        grp.reserve(8);
+        for (Req* r : ordered) {
+            if (r->finished || r->prefill_finished) continue;
+            if (r->should_abort && r->should_abort()) {
+                mark_abort(*r);
+                release_prompt_multi(*r);
+                continue;
+            }
+            if (r->prompt_len - r->prefill_done <= 0) continue;
+            grp.push_back(r);
+            if (static_cast<int>(grp.size()) >= std::min(8, nslots)) break;
+        }
+        if (grp.empty()) return;
+        if (grp.size() == 1) {
+            advance_prefill_chunk(*grp[0]);
+            prefill_cursor = (grp[0]->slot + 1) % nslots;
+            return;
+        }
+        const int G = static_cast<int>(grp.size());
+        int min_rem = grp[0]->prompt_len - grp[0]->prefill_done;
+        bool want_multi = false;
+        for (Req* r : grp) {
+            const int rem = r->prompt_len - r->prefill_done;
+            if (rem < min_rem) min_rem = rem;
+            if (r->spec_eligible) want_multi = true;
+        }
+        int steps = std::min(prefill_chunk, min_rem);
+        const int max_steps_for_g = 256 / G;
+        if (steps > max_steps_for_g) steps = max_steps_for_g;
+        if (steps <= 0) return;
+
+        const int R = G * steps;
+        one_slot_.clear();
+        prefill_toks_.clear();
+        prefill_pos_.clear();
+        one_slot_.reserve(static_cast<size_t>(G));
+        prefill_toks_.reserve(static_cast<size_t>(R));
+        prefill_pos_.reserve(static_cast<size_t>(R));
+        for (int g = 0; g < G; ++g) {
+            Req& r = *grp[static_cast<size_t>(g)];
+            one_slot_.push_back(r.slot);
+            for (int t = 0; t < steps; ++t) {
+                prefill_toks_.push_back(r.prompt_ids[static_cast<size_t>(r.prefill_done + t)]);
+                prefill_pos_.push_back(r.prefill_done + t);
+            }
+        }
+        if (want_multi) multi_tmp_.resize(static_cast<size_t>(R) * static_cast<size_t>(W_));
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::vector<float>> rows =
+            ex.forward_rows(one_slot_, steps, prefill_toks_, prefill_pos_, /*all_logits=*/false,
+                            want_multi ? &multi_tmp_ : nullptr);
+        const double fwd_ms = ms_since(t0);
+        if (static_cast<int>(rows.size()) != G) {
+            throw std::runtime_error("scheduler: forward_rows batch returned " +
+                                     std::to_string(rows.size()) + " rows for " +
+                                     std::to_string(G) + " groups");
+        }
+        const size_t stride_w = static_cast<size_t>(steps) * static_cast<size_t>(W_);
+        if (trace) {
+            LOG_INFO("sched trace: prefill batch G=" + std::to_string(G) + " steps=" +
+                     std::to_string(steps) + " R=" + std::to_string(R) + " slots=[" +
+                     join_ints(one_slot_, one_slot_.size()) + "] ms=" +
+                     std::to_string(static_cast<long long>(fwd_ms)));
+        }
+        for (int g = 0; g < G; ++g) {
+            Req& r = *grp[static_cast<size_t>(g)];
+            r.prefill_done += steps;
+            if (r.spec_eligible) {
+                const size_t base = static_cast<size_t>(g) * stride_w;
+                r.prompt_multi.insert(r.prompt_multi.end(),
+                                      multi_tmp_.begin() + static_cast<long>(base),
+                                      multi_tmp_.begin() + static_cast<long>(base + stride_w));
+            }
+            if (r.prefill_done >= r.prompt_len) {
+                finish_prefill_req(r, std::move(rows[static_cast<size_t>(g)]));
+            }
+        }
+        prefill_cursor = (grp.back()->slot + 1) % nslots;
     }
 
     void advance_prefill_chunk(Req& r) {
@@ -710,7 +847,7 @@ struct Scheduler::Impl {
         }
         const int remaining = r.prompt_len - r.prefill_done;
         int n = std::min(prefill_chunk, remaining);
-        if (n > 32) n = 32;  // device forward_rows rows G*S <= 32
+        if (n > 256) n = 256;  // device forward_rows rows G*S <= 256
         if (n <= 0) return;
         prefill_toks_.clear();
         prefill_pos_.clear();
@@ -748,44 +885,7 @@ struct Scheduler::Impl {
                      " ms=" + std::to_string(static_cast<long long>(fwd_ms)));
         }
         if (!prefill_done) return;
-
-        r.prefill_finished = true;
-        if (r.should_abort && r.should_abort()) {
-            mark_abort(r);
-            release_prompt_multi(r);
-            return;
-        }
-        const int tok_id = sample_token(r, std::move(rows[0]));
-        const bool done = handle_token(r, tok_id);
-        if (done) {
-            release_prompt_multi(r);
-            return;
-        }
-        if (r.spec_eligible) {
-            // Initialize spec state only; the batched warm follows in
-            // warm_ready_specs() right after this prefill round.
-            const int P = r.prompt_len;
-            const size_t W = static_cast<size_t>(W_);
-            if (static_cast<int>(r.prompt_multi.size()) != P * static_cast<int>(W)) {
-                throw std::runtime_error("scheduler: prompt_multi size mismatch at prefill end");
-            }
-            r.spec_active = true;
-            r.spec_warmed = false;
-            r.spec_pos = P;
-            r.spec_first_token = tok_id;
-            r.spec_anchor.resize(W);
-            std::memcpy(r.spec_anchor.data(),
-                        r.prompt_multi.data() + static_cast<size_t>(P - 1) * W,
-                        W * sizeof(float));
-            if (trace) {
-                LOG_INFO("sched trace: prefill complete spec req=" + std::to_string(r.id) +
-                         " slot=" + std::to_string(r.slot) + " u=" + std::to_string(tok_id) +
-                         " pos=" + std::to_string(r.spec_pos) + " warmed=0");
-            }
-        } else {
-            r.feed_token = tok_id;
-            r.feed_pos = r.prompt_len;
-        }
+        finish_prefill_req(r, std::move(rows[0]));
     }
 
     // Batched MTP warm for every spec_active && !spec_warmed && !finished
@@ -1370,14 +1470,88 @@ struct Scheduler::Impl {
         }
     }
 
-    // --- c=1 single-slot T=2 fast path (legacy slot-0 API) ------------------
+    // --- c=1 single-slot T=2/T=3 fast path (legacy slot-0 API) --------------
     void spec_single_fast_path(Req& r) {
         const size_t W = static_cast<size_t>(W_);
         const auto tw0 = std::chrono::steady_clock::now();
         const int old_pos = r.spec_pos;
         static const std::vector<int> slot0_vec = {0};
+        const int K = (single_spec_k_ == 2 && old_pos + 2 < max_seq_) ? 2 : 1;
 
-        // Phase 9: Draft cell on slot 0 via device argmax fast path (no full logits D2H).
+        if (K == 2) {
+            // Phase 10C: K=2 chained MTP draft + T=3 ACLGraph verify + argmax.
+            const auto td0 = std::chrono::steady_clock::now();
+            int cell_pos0 = old_pos - 1;
+            ex.mtp_cells_batch_argmax(slot0_vec, r.spec_anchor.data(), &r.spec_first_token,
+                                      &cell_pos0, fast_sh_, fast_multi_, fast_draft_argmax_);
+            if (fast_draft_argmax_.size() != 1) {
+                throw std::runtime_error("scheduler: fast draft0 argmax size mismatch");
+            }
+            const int d0 = fast_draft_argmax_[0];
+            int cell_pos1 = old_pos;
+            ex.mtp_cells_batch_argmax(slot0_vec, fast_multi_.data(), &d0, &cell_pos1, fast_sh_,
+                                      fast_multi2_, fast_draft_argmax_);
+            if (fast_draft_argmax_.size() != 1) {
+                throw std::runtime_error("scheduler: fast draft1 argmax size mismatch");
+            }
+            const int d1 = fast_draft_argmax_[0];
+            r.spec_draft = d0;
+            const double draft_ms = ms_since(td0);
+
+            const std::vector<int> ids = {r.spec_first_token, d0, d1};
+            const auto tv0 = std::chrono::steady_clock::now();
+            ex.verify_t2_slot0_argmax(ids, old_pos, &fast_vmulti_, fast_verify_argmax_);
+            const double verify_ms = ms_since(tv0);
+            if (fast_verify_argmax_.size() != 3 || fast_vmulti_.size() < 3 * W) {
+                throw std::runtime_error("scheduler: fast verify T=3 argmax output size mismatch");
+            }
+
+            int accepted = 0;
+            if (fast_verify_argmax_[0] == d0) {
+                accepted = 1;
+                if (fast_verify_argmax_[1] == d1) accepted = 2;
+            }
+            const int correction = fast_verify_argmax_[static_cast<size_t>(accepted)];
+            bool stop = false;
+            if (accepted >= 1) stop = spec_commit_token(r, d0);
+            if (!stop && accepted >= 2) stop = spec_commit_token(r, d1);
+            if (!stop) stop = spec_commit_token(r, correction);
+
+            const auto tr0 = std::chrono::steady_clock::now();
+            ex.rollback_after_verify(old_pos, accepted + 1);
+            const double rb_ms = ms_since(tr0);
+
+            double paste_ms = 0.0;
+            if (!r.finished) {
+                r.spec_anchor.assign(
+                    fast_vmulti_.begin() + static_cast<size_t>(accepted) * W,
+                    fast_vmulti_.begin() + static_cast<size_t>(accepted + 1) * W);
+                r.spec_first_token = correction;
+                r.spec_pos = old_pos + accepted + 1;
+                if (accepted == 2) {
+                    const auto tp0 = std::chrono::steady_clock::now();
+                    int tok = d1;
+                    int cp = old_pos + 1;  // SpecRunner: pos_ + K - 1 with K=2
+                    ex.mtp_cells_batch(slot0_vec, fast_multi2_.data(), &tok, &cp, paste_sh_,
+                                       paste_mo_, nullptr, /*need_outputs=*/false);
+                    paste_ms = ms_since(tp0);
+                }
+            }
+            if (trace) {
+                LOG_INFO("sched trace: wave slots=[0] drafts=[" + std::to_string(d0) + "," +
+                         std::to_string(d1) + "] accepted=[" + std::to_string(accepted) +
+                         "] keep=[" + std::to_string(accepted + 1) + "] pos=[" +
+                         std::to_string(old_pos) + "] real=1 fast=1 k=2 draft_ms=" +
+                         std::to_string(static_cast<long long>(draft_ms)) + " verify_ms=" +
+                         std::to_string(static_cast<long long>(verify_ms)) + " rb_ms=" +
+                         std::to_string(static_cast<long long>(rb_ms)) + " paste_ms=" +
+                         std::to_string(static_cast<long long>(paste_ms)) + " total_ms=" +
+                         std::to_string(static_cast<long long>(ms_since(tw0))));
+            }
+            return;
+        }
+
+        // Phase 9: K=1 Draft cell on slot 0 via device argmax fast path (no full logits D2H).
         const auto td0 = std::chrono::steady_clock::now();
         int cell_pos = r.spec_pos - 1;
         ex.mtp_cells_batch_argmax(slot0_vec, r.spec_anchor.data(), &r.spec_first_token,

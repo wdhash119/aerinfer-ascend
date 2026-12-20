@@ -117,7 +117,7 @@ constexpr int kMaxCkpt = 4;
 constexpr int kBatchT = 2;
 // Phase 6/7: maximum batch rows (slots <= 8; Phase 7 generic row batches up
 // to 32 rows). Only scratch/staging capacities scale with this constant.
-constexpr int kMaxBatch = 32;
+constexpr int kMaxBatch = 256;
 // Phase 7 Core-2: per-group rollback alt state (up to 4 pair-verify groups).
 constexpr int kAltGroups = 8;
 
@@ -537,6 +537,7 @@ struct RankState {
     uint64_t captured_ops = 0;
     AclGraphHandle graph2;      // Phase 5B T=2 batched bucket
     bool graph2_valid = false;
+    int graph2_T = 0;
     bool graph2_has_topk = false;
     uint64_t captured_ops2 = 0;
     AclGraphHandle graphB;      // Phase 6 multi-slot batch bucket (rows = slots 0..Wb-1)
@@ -1358,7 +1359,9 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
     up_f32_vec(rs.gdn_l2_gamma,
                std::vector<float>(static_cast<size_t>(dh),
                                   1.0f / std::sqrt(static_cast<float>(dh))));
-    A32(rs.rstd_scratch, 512);
+    A32(rs.rstd_scratch,
+        static_cast<size_t>(kMaxBatch) *
+            static_cast<size_t>(std::max({16, nv_l, nk_l, nq_l, S})));
     // Phase 9: size qx_int8 for max(H, W) so HC down_inj (K=W=8192) can run W8A8-NZ.
     if (!rs.qx_int8.alloc(static_cast<size_t>(std::max(H, W)) * static_cast<size_t>(kMaxBatch)))
         throw std::runtime_error("alloc failed");
@@ -2393,11 +2396,12 @@ bool DeviceQwen4Executor::Impl::gdn_forward_T(RankState& rs, int r, int gidx, vo
                 off16(rs.gdn_conv_out.ptr(), static_cast<int64_t>(t) * Cc), 1, Cc, 4,
                 rs.slots))
             return fail(rs, "causal_conv1d_v310 T");
-        if (t == 0 && Tb == kBatchT) {
-            // preserve post-token-0 conv state for keep=1 rollback
+        if (t < Tb - 1 && (Tb == 2 || Tb == 3)) {
+            // preserve post-token-t conv state for keep=(t+1) rollback
             if (!op_muls(st, ws, rs.gconv_state[static_cast<size_t>(gidx)].ptr(), 1.0f,
-                         rs.alt_gconv[static_cast<size_t>(gidx)].ptr(), {4, Cc},
-                         ACL_FLOAT16))
+                         off16(rs.alt_gconv[static_cast<size_t>(gidx)].ptr(),
+                               static_cast<int64_t>(t) * 4 * Cc),
+                         {4, Cc}, ACL_FLOAT16))
                 return fail(rs, "alt conv state copy");
         }
     }
@@ -2474,10 +2478,12 @@ bool DeviceQwen4Executor::Impl::gdn_forward_T(RankState& rs, int r, int gidx, vo
                 nullptr, off16(rs.gdn_o_out.ptr(), static_cast<int64_t>(t) * vd_l), 1, nk_l,
                 nv_l, dh, rs.slots, 1, 1.0f / std::sqrt(static_cast<float>(dh))))
             return fail(rs, "recurrent_gdn_v310 T");
-        if (t == 0 && Tb == kBatchT) {
-            // preserve post-token-0 delta-rule state for keep=1 rollback
+        if (t < Tb - 1 && (Tb == 2 || Tb == 3)) {
+            // preserve post-token-t delta-rule state for keep=(t+1) rollback
+            const int64_t gdn_elems = static_cast<int64_t>(nv_l) * dh * dh;
             if (!op_muls(st, ws, rs.gdn_state[static_cast<size_t>(gidx)].ptr(), 1.0f,
-                         rs.alt_gdn[static_cast<size_t>(gidx)].ptr(),
+                         off16(rs.alt_gdn[static_cast<size_t>(gidx)].ptr(),
+                               static_cast<int64_t>(t) * gdn_elems),
                          {static_cast<int64_t>(nv_l) * dh, dh}, ACL_FLOAT16))
                 return fail(rs, "alt gdn state copy");
         }
@@ -3344,8 +3350,10 @@ bool DeviceQwen4Executor::Impl::ple_device_inject_T(RankState& rs, aclrtStream s
                     off16(rs.stack_buf[other].ptr(), static_cast<int64_t>(t) * W), {S, H},
                     ACL_FLOAT16))
             return fail(rs, "ple stack add T");
-        if (t == 0 && Tb == kBatchT && rs.alt_ple_hist.bytes() > 0) {
-            if (!op_muls(st, ws, rs.ple_d_hist.ptr(), 1.0f, rs.alt_ple_hist.ptr(),
+        if (t < Tb - 1 && (Tb == 2 || Tb == 3) && rs.alt_ple_hist.bytes() > 0) {
+            if (!op_muls(st, ws, rs.ple_d_hist.ptr(), 1.0f,
+                         off32(rs.alt_ple_hist.ptr(),
+                               static_cast<int64_t>(t) * static_cast<int64_t>(ple_hist_len) * W),
                          {ple_hist_len, W}, ACL_FLOAT))
                 return fail(rs, "alt ple hist copy");
         }
@@ -4577,7 +4585,7 @@ bool DeviceQwen4Executor::Impl::w4a8_full_body_T(RankState& rs, int r, int Tb, i
     prof_mark(rs, st, 10, prev);
     if (!matmul_run(rs, st, ws, rs.head, rs.final_h.ptr(), rs.logits_local.ptr(), Tb))
         return false;
-    if (topk_in_graph && Tb == kBatchT && !argmax_dev_disabled.load()) {
+    if (topk_in_graph && (Tb == 2 || Tb == 3) && !argmax_dev_disabled.load()) {
         if (!op_topk_last(st, ws, rs.logits_local.ptr(), rs.logits_topk_val.ptr(),
                           rs.logits_topk_idx.ptr(), Tb, rs.vocab_l, 2, ACL_FLOAT16)) {
             argmax_dev_disabled.store(true);
@@ -4775,16 +4783,18 @@ bool DeviceQwen4Executor::Impl::ple_device_inject_rows(RankState& rs, aclrtStrea
         if (!op_mul(st, ws, rs.ple_d_s2_f32.ptr(), rs.ple_d_val_f32.ptr(), rs.ple_d_G_f32.ptr(),
                     dimsRS1, dimsR1H, dimsRSH, ACL_FLOAT))
             return fail(rs, "ple vec G mul");
-        const bool fast_prefill_conv = (G == 1 && !alt_mode);
-        void* n_dst = fast_prefill_conv ? off32(rs.ple_d_N_f32.ptr(), hist_elems)
-                                        : rs.ple_d_N_f32.ptr();
+        const bool fast_prefill_g1 = (G == 1 && !alt_mode);
+        const bool fast_prefill_multi = (G > 1 && !alt_mode);
+        void* n_dst = fast_prefill_g1 ? off32(rs.ple_d_N_f32.ptr(), hist_elems)
+                                      : (fast_prefill_multi ? rs.ple_d_tmp2_f32.ptr()
+                                                            : rs.ple_d_N_f32.ptr());
         if (!norm_RxSH(rs.ple_d_G_f32.ptr(), rs.ple_d_norm_conv.ptr(), n_dst,
                        "ple vec conv norm"))
             return false;
         const DevMem* wjs[3] = {&rs.ple_d_w0, &rs.ple_d_w1, &rs.ple_d_w2};
         const int dil = ple_dilation;
         void* conv_out_ptr = nullptr;
-        if (fast_prefill_conv) {
+        if (fast_prefill_g1) {
             // Contiguous [ple_hist_len + R, W] 4-tap dilated conv for G==1 prefill.
             if (!op_muls(st, ws, rs.row_ple_hist.ptr(), 1.0f, rs.ple_d_N_f32.ptr(),
                          {ple_hist_len, W64}, ACL_FLOAT))
@@ -4811,6 +4821,49 @@ bool DeviceQwen4Executor::Impl::ple_device_inject_rows(RankState& rs, aclrtStrea
             if (!op_muls(st, ws, off32(rs.ple_d_N_f32.ptr(), R64 * W64), 1.0f,
                          rs.row_ple_hist.ptr(), {ple_hist_len, W64}, ACL_FLOAT))
                 return fail(rs, "ple vec hist suffix");
+        } else if (fast_prefill_multi) {
+            // Phase 10B: per-group contiguous [ple_hist_len + steps, W] 4-tap dilated conv
+            // for batched prefill (G > 1, !alt_mode): G * 7 ops instead of R * 10 ops.
+            const int64_t st64 = steps;
+            const std::vector<int64_t> dimsSW = {st64, W64};
+            void* n_win = off32(rs.ple_d_N_f32.ptr(), hist_elems);
+            for (int g = 0; g < G; ++g) {
+                void* hist_g =
+                    off32(rs.row_ple_hist.ptr(), static_cast<int64_t>(g) * hist_elems);
+                void* n_src =
+                    off32(rs.ple_d_tmp2_f32.ptr(), static_cast<int64_t>(g) * st64 * W64);
+                void* out_g =
+                    off32(rs.ple_d_acc0_f32.ptr(), static_cast<int64_t>(g) * st64 * W64);
+                if (!op_muls(st, ws, hist_g, 1.0f, rs.ple_d_N_f32.ptr(), {ple_hist_len, W64},
+                             ACL_FLOAT) ||
+                    !op_muls(st, ws, n_src, 1.0f, n_win, dimsSW, ACL_FLOAT))
+                    return fail(rs, "ple vec grp prefix");
+                if (!op_mul(st, ws, n_win, rs.ple_d_w3.ptr(), rs.ple_d_acc1_f32.ptr(), dimsSW,
+                            dims1W, dimsSW, ACL_FLOAT))
+                    return fail(rs, "ple vec grp w3");
+                if (!op_mul(st, ws, rs.ple_d_N_f32.ptr(), wjs[0]->ptr(), rs.ple_d_tmp_f32.ptr(),
+                            dimsSW, dims1W, dimsSW, ACL_FLOAT) ||
+                    !op_add(st, ws, rs.ple_d_acc1_f32.ptr(), rs.ple_d_tmp_f32.ptr(),
+                            rs.ple_d_key_f32.ptr(), dimsSW, ACL_FLOAT))
+                    return fail(rs, "ple vec grp tap0");
+                if (!op_mul(st, ws, off32(rs.ple_d_N_f32.ptr(), static_cast<int64_t>(dil) * W64),
+                            wjs[1]->ptr(), rs.ple_d_tmp_f32.ptr(), dimsSW, dims1W, dimsSW,
+                            ACL_FLOAT) ||
+                    !op_add(st, ws, rs.ple_d_key_f32.ptr(), rs.ple_d_tmp_f32.ptr(),
+                            rs.ple_d_acc1_f32.ptr(), dimsSW, ACL_FLOAT))
+                    return fail(rs, "ple vec grp tap1");
+                if (!op_mul(st, ws,
+                            off32(rs.ple_d_N_f32.ptr(), static_cast<int64_t>(2 * dil) * W64),
+                            wjs[2]->ptr(), rs.ple_d_tmp_f32.ptr(), dimsSW, dims1W, dimsSW,
+                            ACL_FLOAT) ||
+                    !op_add(st, ws, rs.ple_d_acc1_f32.ptr(), rs.ple_d_tmp_f32.ptr(), out_g,
+                            dimsSW, ACL_FLOAT))
+                    return fail(rs, "ple vec grp tap2");
+                if (!op_muls(st, ws, off32(rs.ple_d_N_f32.ptr(), st64 * W64), 1.0f, hist_g,
+                             {ple_hist_len, W64}, ACL_FLOAT))
+                    return fail(rs, "ple vec grp suffix");
+            }
+            conv_out_ptr = rs.ple_d_acc0_f32.ptr();
         } else {
             const size_t row_bytes = static_cast<size_t>(W) * 4u;
             for (int rr = 0; rr < R; ++rr) {
@@ -6307,12 +6360,18 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
     if (use_graph) {
         bool need_capture = false;
         for (int r = 0; r < world; ++r) {
-            if (ranks[r] && !ranks[r]->graph2_valid) need_capture = true;
+            if (ranks[r] && (!ranks[r]->graph2_valid || ranks[r]->graph2_T != Tb))
+                need_capture = true;
         }
         if (need_capture) {
             tp.run_all([&](int r) {
                 RankState& rs = *ranks[r];
                 if (rs.err) return;
+                if (rs.graph2_valid) {
+                    rs.graph2.destroy();
+                    rs.graph2_valid = false;
+                    rs.graph2_T = 0;
+                }
                 snapshot_states_rank(rs, tp.stream(r));
             });
             check_errors("T2 graph snapshot");
@@ -6320,7 +6379,7 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
                 RankState& rs = *ranks[r];
                 if (rs.err) return;
                 aclrtStream st = tp.stream(r);
-                if (!w4a8_full_body_T(rs, r, kBatchT, Sm_graph, st, tp.workspace(r)))
+                if (!w4a8_full_body_T(rs, r, Tb, Sm_graph, st, tp.workspace(r)))
                     rs.err = true;
             });
             check_errors("T2 graph warmup");
@@ -6349,7 +6408,7 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
                 RankState& rs = *ranks[r];
                 if (rs.err) return;
                 aclrtStream st = tp.stream(r);
-                if (!w4a8_full_body_T(rs, r, kBatchT, Sm_graph, st, tp.workspace(r)))
+                if (!w4a8_full_body_T(rs, r, Tb, Sm_graph, st, tp.workspace(r)))
                     rs.err = true;
             });
             check_errors("T2 graph capture body");
@@ -6362,10 +6421,11 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
                 }
                 rs.captured_ops2 = g_op_launches;
                 rs.graph2_has_topk = topk_in_graph && !argmax_dev_disabled.load();
+                rs.graph2_T = Tb;
                 rs.graph2_valid = true;
             });
             check_errors("T2 graph end_capture");
-            LOG_INFO(std::string("qwen4_device: T=") + std::to_string(kBatchT) +
+            LOG_INFO(std::string("qwen4_device: T=") + std::to_string(Tb) +
                      " (Sm=" + std::to_string(Sm_graph) + ") ACLGraph captured per rank in " +
                      std::to_string(static_cast<long long>(now_ms() - t_cap0)) + " ms, " +
                      std::to_string(ranks[0] ? ranks[0]->captured_ops2 : 0ull) +
@@ -6446,7 +6506,7 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
             }
             bool topk_enqueued = false;
             if (dev_argmax && !argmax_dev_disabled.load()) {
-                if (topk_in_graph && Tb == kBatchT) {
+                if (topk_in_graph && (Tb == 2 || Tb == 3)) {
                     topk_enqueued = true;
                 } else if (op_topk_last(st, tp.workspace(r), rs.logits_local.ptr(),
                                         rs.logits_topk_val.ptr(), rs.logits_topk_idx.ptr(), Tb,
@@ -7080,7 +7140,7 @@ std::vector<float> DeviceQwen4Executor::forward_ex(const std::vector<int>& token
     // Phase 5B: T=2 requests (MTP K=1 verify) run through the batched body
     // (T=2 ACLGraph bucket when graph_active; eager batched body otherwise).
     const bool use_batch =
-        (T == kBatchT) && im.t2_batch && im.moe_w4a8 && !im.debug_stats;
+        (T == 2 || T == 3) && im.t2_batch && im.moe_w4a8 && !im.debug_stats;
     if (use_batch) {
         std::vector<float> bout;
         std::vector<float> bmulti;
@@ -7247,7 +7307,7 @@ std::vector<std::vector<float>> DeviceQwen4Executor::forward_rows(
         throw std::runtime_error("forward_rows: too many groups (max slot_capacity/8)");
     const int64_t R64 = static_cast<int64_t>(G) * static_cast<int64_t>(steps);
     if (R64 <= 0 || R64 > kMaxBatch)
-        throw std::runtime_error("forward_rows: rows G*steps out of range (<=32)");
+        throw std::runtime_error("forward_rows: rows G*steps out of range (<=256)");
     const int R = static_cast<int>(R64);
     if (static_cast<int>(tokens.size()) != R || static_cast<int>(positions.size()) != R)
         throw std::runtime_error("forward_rows: tokens/positions size mismatch");
@@ -7557,11 +7617,10 @@ void DeviceQwen4Executor::rollback_after_verify(int pos_before, int keep) {
     }
     const int slot = keep - 1;
     if (im.ckpt_from_batch) {
-        // Phase 5B T=2 batched verify: ckpt[0] = pre-verify state,
-        // ckpt[1] = post-verify state (both tokens).
-        if (keep == 1) {
-            // Restore the post-token-0 state captured inside the batched body
-            // (alt_gconv/alt_gdn/alt_ple_hist) -- no T=1 replay required.
+        // Phase 5B/10C T=2/3 batched verify: alt_*[keep-1] holds post-token-(keep-1)
+        // state for keep < ckpt_T; live state is post-verify for keep == ckpt_T.
+        if (keep < im.ckpt_T) {
+            const int alt_slot = keep - 1;
             im.tp.run_all([&](int r) {
                 RankState& rs = *im.ranks[r];
                 if (rs.err) return;
@@ -7571,14 +7630,21 @@ void DeviceQwen4Executor::rollback_after_verify(int pos_before, int keep) {
                     im.fail(rs, "rollback batch pre-sync");
                     return;
                 }
+                const int64_t gdn_elems = static_cast<int64_t>(rs.nv_l) * rs.dh * rs.dh;
                 for (int g = 0; g < rs.n_gdn; ++g) {
                     const size_t gi = static_cast<size_t>(g);
-                    if (!op_muls(st, ws, rs.alt_gconv[gi].ptr(), 1.0f, rs.gconv_state[gi].ptr(),
-                                 {4, rs.C_conv_l}, ACL_FLOAT16)) {
+                    if (!op_muls(st, ws,
+                                 off16(rs.alt_gconv[gi].ptr(),
+                                       static_cast<int64_t>(alt_slot) * 4 * rs.C_conv_l),
+                                 1.0f, rs.gconv_state[gi].ptr(), {4, rs.C_conv_l},
+                                 ACL_FLOAT16)) {
                         im.fail(rs, "rollback batch conv restore");
                         return;
                     }
-                    if (!op_muls(st, ws, rs.alt_gdn[gi].ptr(), 1.0f, rs.gdn_state[gi].ptr(),
+                    if (!op_muls(st, ws,
+                                 off16(rs.alt_gdn[gi].ptr(),
+                                       static_cast<int64_t>(alt_slot) * gdn_elems),
+                                 1.0f, rs.gdn_state[gi].ptr(),
                                  {static_cast<int64_t>(rs.nv_l) * rs.dh, rs.dh},
                                  ACL_FLOAT16)) {
                         im.fail(rs, "rollback batch gdn restore");
@@ -7586,8 +7652,12 @@ void DeviceQwen4Executor::rollback_after_verify(int pos_before, int keep) {
                     }
                 }
                 if (rs.ple_enabled && rs.moe_w4a8 && rs.alt_ple_hist.bytes() > 0) {
-                    if (!op_muls(st, ws, rs.alt_ple_hist.ptr(), 1.0f, rs.ple_d_hist.ptr(),
-                                 {im.ple_hist_len, im.W}, ACL_FLOAT)) {
+                    if (!op_muls(st, ws,
+                                 off32(rs.alt_ple_hist.ptr(),
+                                       static_cast<int64_t>(alt_slot) *
+                                           static_cast<int64_t>(im.ple_hist_len) * im.W),
+                                 1.0f, rs.ple_d_hist.ptr(), {im.ple_hist_len, im.W},
+                                 ACL_FLOAT)) {
                         im.fail(rs, "rollback batch ple restore");
                         return;
                     }
@@ -7595,7 +7665,7 @@ void DeviceQwen4Executor::rollback_after_verify(int pos_before, int keep) {
                 if (aclrtSynchronizeStream(st) != ACL_SUCCESS) im.fail(rs, "rollback batch sync");
             });
             im.check_errors("rollback_after_verify");
-            im_seq_len = pos_before + 1;
+            im_seq_len = pos_before + keep;
             if (static_cast<int>(im_seq_ids.size()) > im_seq_len)
                 im_seq_ids.resize(static_cast<size_t>(im_seq_len));
             else if (static_cast<int>(im_seq_ids.size()) < im_seq_len)
@@ -8115,8 +8185,8 @@ void DeviceQwen4Executor::verify_t2_slot0_argmax(const std::vector<int>& token_i
     Impl& im = *impl_;
     if (!im.ok_flag) throw std::runtime_error("DeviceQwen4Executor: not initialized");
     const int T = static_cast<int>(token_ids.size());
-    if (T != kBatchT) {
-        throw std::runtime_error("verify_t2_slot0_argmax: requires T==2");
+    if (T != 2 && T != 3) {
+        throw std::runtime_error("verify_t2_slot0_argmax: requires T==2 or T==3");
     }
     const bool use_batch = im.t2_batch && im.moe_w4a8 && !im.debug_stats;
     if (!use_batch) {
