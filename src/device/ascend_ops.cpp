@@ -1080,7 +1080,7 @@ bool op_index_select_rows(aclrtStream stream, DevWorkspace& ws,
         LOG_ERROR("ascend_ops: IndexSelectRows invalid null tensor pointer");
         return false;
     }
-    if (dtype != ACL_FLOAT && dtype != ACL_FLOAT16) {
+    if (dtype != ACL_FLOAT && dtype != ACL_FLOAT16 && dtype != ACL_INT32 && dtype != ACL_INT8) {
         LOG_ERROR("ascend_ops: IndexSelectRows unsupported dtype " +
                   std::to_string(static_cast<int>(dtype)));
         return false;

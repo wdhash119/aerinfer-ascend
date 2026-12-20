@@ -4130,15 +4130,38 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
                              ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS) {
             return fail(rs, "moe grouped h2d meta");
         }
-        // Reuse moe_routed_f32 (tk*Hn*M2*4 bytes) as temporary x_g_f16 [R_tot, Hn].
-        if (!op_index_select_rows(st, ws, x, Tb, Hn, ACL_FLOAT16,
-                                  rs.moe_sorted_tok_i32.ptr(), R_tot,
-                                  rs.moe_routed_f32.ptr()))
-            return fail(rs, "moe grouped gather x");
-        if (!op_w4a8_pack(st, ws, rs.moe_routed_f32.ptr(), rs.moe_gx_low.ptr(),
-                          rs.moe_gx_high.ptr(), rs.moe_gx_scale.ptr(), rs.moe_gx_sum.ptr(),
-                          R_tot, Hn))
-            return fail(rs, "w4a8_pack(x grouped)");
+        static const bool kMoePackDedup = []() {
+            const char* e = std::getenv("PROTO_MOE_GROUPED_PACK_DEDUP");
+            return !(e && e[0] == '0');
+        }();
+        if (kMoePackDedup && (Hn % 8) == 0 && (Hn % 128) == 0) {
+            // Phase 16B: pack unique Tb input rows once (~8x less w4a8_pack work),
+            // then gather compact int8/fp32 packed rows into expert-sorted order.
+            const int64_t low_i32_cols = Hn / 8;          // Hn/2 bytes as int32 (bit-exact)
+            const int64_t sc_f32_cols = (Hn / 128) * 8;   // (Hn/128)*8 fp32 per row
+            if (!op_w4a8_pack(st, ws, x, rs.moe_x_low.ptr(), rs.moe_x_high.ptr(),
+                              rs.moe_x_scale.ptr(), rs.moe_x_sum.ptr(), Tb, Hn))
+                return fail(rs, "w4a8_pack(x grouped dedup)");
+            if (!op_index_select_rows(st, ws, rs.moe_x_low.ptr(), Tb, low_i32_cols, ACL_INT32,
+                                      rs.moe_sorted_tok_i32.ptr(), R_tot, rs.moe_gx_low.ptr()) ||
+                !op_index_select_rows(st, ws, rs.moe_x_high.ptr(), Tb, low_i32_cols, ACL_INT32,
+                                      rs.moe_sorted_tok_i32.ptr(), R_tot, rs.moe_gx_high.ptr()) ||
+                !op_index_select_rows(st, ws, rs.moe_x_scale.ptr(), Tb, sc_f32_cols, ACL_FLOAT,
+                                      rs.moe_sorted_tok_i32.ptr(), R_tot, rs.moe_gx_scale.ptr()) ||
+                !op_index_select_rows(st, ws, rs.moe_x_sum.ptr(), Tb, sc_f32_cols, ACL_FLOAT,
+                                      rs.moe_sorted_tok_i32.ptr(), R_tot, rs.moe_gx_sum.ptr()))
+                return fail(rs, "moe grouped gather packed x");
+        } else {
+            // Reuse moe_routed_f32 (tk*Hn*M2*4 bytes) as temporary x_g_f16 [R_tot, Hn].
+            if (!op_index_select_rows(st, ws, x, Tb, Hn, ACL_FLOAT16,
+                                      rs.moe_sorted_tok_i32.ptr(), R_tot,
+                                      rs.moe_routed_f32.ptr()))
+                return fail(rs, "moe grouped gather x");
+            if (!op_w4a8_pack(st, ws, rs.moe_routed_f32.ptr(), rs.moe_gx_low.ptr(),
+                              rs.moe_gx_high.ptr(), rs.moe_gx_scale.ptr(), rs.moe_gx_sum.ptr(),
+                              R_tot, Hn))
+                return fail(rs, "w4a8_pack(x grouped)");
+        }
     } else {
         if (!op_w4a8_pack(st, ws, x, rs.moe_x_low.ptr(), rs.moe_x_high.ptr(),
                           rs.moe_x_scale.ptr(), rs.moe_x_sum.ptr(), Tb, Hn))

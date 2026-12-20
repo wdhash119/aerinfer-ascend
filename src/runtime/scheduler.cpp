@@ -145,7 +145,9 @@ struct Scheduler::Impl {
     // Synthetic dummy positions stay bounded (the device KV cache is max_seq
     // deep); a dummy slot is reset once its next position would reach the cap.
     int dummy_cap_ = 1024;
-    int prefill_chunk = 32;  // PROTO_PREFILL_CHUNK (1..64)
+    int prefill_chunk = 32;  // PROTO_PREFILL_CHUNK (1..256)
+    bool prefill_chunk_adaptive_ = true;  // Phase 16A: scale chunk up to min(256/G, max) for low-G long prompts
+    int prefill_chunk_max_ = 128;         // PROTO_PREFILL_CHUNK_MAX (32..256)
     bool batch_prefill_ = true;  // Phase 10B: batch multi-slot prefill (PROTO_BATCH_PREFILL=0|1)
     int pair_max_g_ = 8;     // Phase 10: max groups per verify wave (PROTO_PAIR_MAX_G, 4 or 8)
     bool pair_g2_ = true;    // Phase 10: allow pair-2 graph for G_real<=2 (PROTO_PAIR_G2=0|1)
@@ -258,9 +260,16 @@ struct Scheduler::Impl {
         dummy_pos.assign(static_cast<size_t>(nslots), 0);
         for (int s = 0; s < nslots; ++s) free_slots.push_back(s);
 
+        const char* env_pc = std::getenv("PROTO_PREFILL_CHUNK");
+        const bool pc_explicit = (env_pc && *env_pc);
         prefill_chunk = parse_int_env("PROTO_PREFILL_CHUNK", 32);
         if (prefill_chunk < 1) prefill_chunk = 1;
-        if (prefill_chunk > 64) prefill_chunk = 64;
+        if (prefill_chunk > 256) prefill_chunk = 256;
+        prefill_chunk_adaptive_ =
+            !pc_explicit && (parse_int_env("PROTO_PREFILL_CHUNK_ADAPTIVE", 1) != 0);
+        prefill_chunk_max_ = parse_int_env("PROTO_PREFILL_CHUNK_MAX", 128);
+        if (prefill_chunk_max_ < 32) prefill_chunk_max_ = 32;
+        if (prefill_chunk_max_ > 256) prefill_chunk_max_ = 256;
         batch_prefill_ = (parse_int_env("PROTO_BATCH_PREFILL", 1) != 0);
         pair_max_g_ = parse_int_env("PROTO_PAIR_MAX_G", 8);
         if (pair_max_g_ > 8) pair_max_g_ = 8;
@@ -805,9 +814,11 @@ struct Scheduler::Impl {
             if (rem < min_rem) min_rem = rem;
             if (r->spec_eligible) want_multi = true;
         }
-        int steps = std::min(prefill_chunk, min_rem);
         const int max_steps_for_g = 256 / G;
-        if (steps > max_steps_for_g) steps = max_steps_for_g;
+        const int target_chunk = prefill_chunk_adaptive_
+                                     ? std::min(prefill_chunk_max_, max_steps_for_g)
+                                     : std::min(prefill_chunk, max_steps_for_g);
+        int steps = std::min(target_chunk, min_rem);
         if (steps <= 0) return;
 
         const int R = G * steps;
@@ -866,7 +877,8 @@ struct Scheduler::Impl {
             return;
         }
         const int remaining = r.prompt_len - r.prefill_done;
-        int n = std::min(prefill_chunk, remaining);
+        const int target_chunk = prefill_chunk_adaptive_ ? prefill_chunk_max_ : prefill_chunk;
+        int n = std::min(target_chunk, remaining);
         if (n > 256) n = 256;  // device forward_rows rows G*S <= 256
         if (n <= 0) return;
         prefill_toks_.clear();
