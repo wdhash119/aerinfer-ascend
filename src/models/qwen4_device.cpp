@@ -4329,6 +4329,7 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
         // D2H topk_idx (~<=8 KB), O(R_tot+E) host counting-sort by expert id,
         // H2D sorted_tok / inv_perm / group_ends, then 1 grouped gate_up +
         // 1 grouped down launch per layer (reading each expert weight once).
+        double sp = rs.profile ? now_ms() : 0.0;
         if (aclrtMemcpyAsync(rs.host_moe_topk_idx.data(),
                              static_cast<size_t>(R_tot) * sizeof(int32_t),
                              rs.moe_topk_idx_i32.ptr(),
@@ -4373,6 +4374,7 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
                              ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS) {
             return fail(rs, "moe grouped h2d meta");
         }
+        prof_mark(rs, st, 33, sp);  // moe_sub: d2h+sync+sort+h2d
         static const bool kMoePackDedup = []() {
             const char* e = std::getenv("PROTO_MOE_GROUPED_PACK_DEDUP");
             return !(e && e[0] == '0');
@@ -4405,6 +4407,7 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
                               R_tot, Hn))
                 return fail(rs, "w4a8_pack(x grouped)");
         }
+        prof_mark(rs, st, 34, sp);  // moe_sub: pack+gather x
     } else {
         if (!op_w4a8_pack(st, ws, x, rs.moe_x_low.ptr(), rs.moe_x_high.ptr(),
                           rs.moe_x_scale.ptr(), rs.moe_x_sum.ptr(), Tb, Hn))
@@ -4414,30 +4417,54 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
     for (int sc = 0; sc < nchunks; ++sc) {
         MoeDevW& mw = rs.moe[static_cast<size_t>(L) * nchunks + sc];
         if (use_grouped) {
+            double sp = rs.profile ? now_ms() : 0.0;
             if (!op_w4a8_int4_matmul_grouped(
                     st, ws, rs.moe_gx_low.ptr(), rs.moe_gx_high.ptr(),
                     rs.moe_gx_scale.ptr(), rs.moe_gx_sum.ptr(), mw.codes_gu.ptr(),
                     mw.scale_gu.ptr(), mw.offset_gu.ptr(), mw.wsum_gu.ptr(),
                     rs.moe_group_ends_i64.ptr(), rs.moe_gu_out.ptr(), R_tot, E, Ngu, Hn))
                 return fail(rs, "w4a8 grouped gate_up T");
-            // SwiGLU + pack for R_tot > 128 (swiglu_pack kernel limit is 128 rows).
-            // Reuse moe_down_out_f16 (tk*Hn*M2*2 bytes) for silu_buf and act_buf.
-            void* silu_buf = rs.moe_down_out_f16.ptr();
-            void* act_buf = off16(rs.moe_down_out_f16.ptr(),
-                                  static_cast<int64_t>(R_tot) * Wml);
-            if (!op_silu_v(st, ws,
-                           nd_strided(rs.moe_gu_out.ptr(), {R_tot, Wml}, {2 * Wml, 1},
-                                      {R_tot, 2 * Wml}, 0),
-                           nd_dense(silu_buf, {R_tot, Wml}), ACL_FLOAT16))
-                return fail(rs, "moe grouped silu T");
-            if (!op_mul_v(st, ws, nd_dense(silu_buf, {R_tot, Wml}),
-                          nd_strided(rs.moe_gu_out.ptr(), {R_tot, Wml}, {2 * Wml, 1},
-                                     {R_tot, 2 * Wml}, Wml),
-                          nd_dense(act_buf, {R_tot, Wml}), ACL_FLOAT16))
-                return fail(rs, "moe grouped mul T");
-            if (!op_w4a8_pack(st, ws, act_buf, rs.moe_d_low.ptr(), rs.moe_d_high.ptr(),
-                              rs.moe_d_scale.ptr(), rs.moe_d_sum.ptr(), R_tot, Wml))
-                return fail(rs, "w4a8_pack(mid grouped)");
+            prof_mark(rs, st, 35, sp);  // moe_sub: grouped gate_up
+            static const bool kMoeGroupedSwigluPack = []() {
+                const char* e = std::getenv("PROTO_MOE_GROUPED_SWIGLU_PACK");
+                return !(e && e[0] == '0');
+            }();
+            if (kMoeGroupedSwigluPack) {
+                // Fused SwiGLU + pack in 128-row chunks (kernel row limit is 128).
+                for (int r0 = 0; r0 < R_tot; r0 += 128) {
+                    const int rc = std::min(128, R_tot - r0);
+                    const int64_t gu_off = static_cast<int64_t>(r0) * Ngu;
+                    const size_t dlo_off = static_cast<size_t>(r0) * static_cast<size_t>(Wml / 2);
+                    const int64_t dsc_off = static_cast<int64_t>(r0) * (Wml / 128) * 8;
+                    if (!op_w4a8_swiglu_pack(
+                            st, ws, off16(rs.moe_gu_out.ptr(), gu_off),
+                            static_cast<uint8_t*>(rs.moe_d_low.ptr()) + dlo_off,
+                            static_cast<uint8_t*>(rs.moe_d_high.ptr()) + dlo_off,
+                            off32(rs.moe_d_scale.ptr(), dsc_off),
+                            off32(rs.moe_d_sum.ptr(), dsc_off), rc, Wml))
+                        return fail(rs, "w4a8 grouped swiglu_pack T");
+                }
+            } else {
+                // SwiGLU + pack for R_tot > 128 (swiglu_pack kernel limit is 128 rows).
+                // Reuse moe_down_out_f16 (tk*Hn*M2*2 bytes) for silu_buf and act_buf.
+                void* silu_buf = rs.moe_down_out_f16.ptr();
+                void* act_buf = off16(rs.moe_down_out_f16.ptr(),
+                                      static_cast<int64_t>(R_tot) * Wml);
+                if (!op_silu_v(st, ws,
+                               nd_strided(rs.moe_gu_out.ptr(), {R_tot, Wml}, {2 * Wml, 1},
+                                          {R_tot, 2 * Wml}, 0),
+                               nd_dense(silu_buf, {R_tot, Wml}), ACL_FLOAT16))
+                    return fail(rs, "moe grouped silu T");
+                if (!op_mul_v(st, ws, nd_dense(silu_buf, {R_tot, Wml}),
+                              nd_strided(rs.moe_gu_out.ptr(), {R_tot, Wml}, {2 * Wml, 1},
+                                         {R_tot, 2 * Wml}, Wml),
+                              nd_dense(act_buf, {R_tot, Wml}), ACL_FLOAT16))
+                    return fail(rs, "moe grouped mul T");
+                if (!op_w4a8_pack(st, ws, act_buf, rs.moe_d_low.ptr(), rs.moe_d_high.ptr(),
+                                  rs.moe_d_scale.ptr(), rs.moe_d_sum.ptr(), R_tot, Wml))
+                    return fail(rs, "w4a8_pack(mid grouped)");
+            }
+            prof_mark(rs, st, 36, sp);  // moe_sub: swiglu+pack
             // Reuse moe_routed_f32 as temporary dn_grouped_f16 [R_tot, Hn], then
             // unpermute back into moe_down_out_f16 [Tb, tk, Hn].
             if (!op_w4a8_int4_matmul_grouped(
@@ -4446,10 +4473,12 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
                     mw.scale_dn.ptr(), mw.offset_dn.ptr(), mw.wsum_dn.ptr(),
                     rs.moe_group_ends_i64.ptr(), rs.moe_routed_f32.ptr(), R_tot, E, Hn, Wml))
                 return fail(rs, "w4a8 grouped down T");
+            prof_mark(rs, st, 37, sp);  // moe_sub: grouped down
             if (!op_index_select_rows(st, ws, rs.moe_routed_f32.ptr(), R_tot, Hn,
                                       ACL_FLOAT16, rs.moe_inv_perm_i32.ptr(), R_tot,
                                       rs.moe_down_out_f16.ptr()))
                 return fail(rs, "moe grouped unpermute T");
+            prof_mark(rs, st, 38, sp);  // moe_sub: unpermute
         } else {
         // Phase 7: the routed W4A8 Cube kernel requires out_rows <= 128
         // (rows_tk = mc*tk <= 128 -> mc <= 16 rows for topk=8). Tb <= 16 runs
@@ -6463,12 +6492,15 @@ bool DeviceQwen4Executor::Impl::w4a8_full_body_rows(RankState& rs, int r, int G,
         std::snprintf(
             buf, sizeof(buf),
             "profile_rows G=%d steps=%d R=%d ops=%llu | hc=%.1f gdn=%.1f(conv=%.1f prep=%.1f rec=%.1f) "
-            "qsa=%.1f(dn=%.1f kv=%.1f att=%.1f) ple=%.1f moe=%.1f(rt=%.1f rd=%.1f sh=%.1f cb=%.1f) head=%.1f",
+            "qsa=%.1f(dn=%.1f kv=%.1f att=%.1f) ple=%.1f moe=%.1f(rt=%.1f rd=%.1f sh=%.1f cb=%.1f) "
+            "moe_sub(meta=%.1f px=%.1f gu=%.1f swp=%.1f dn=%.1f unp=%.1f) head=%.1f",
             G, steps, R,
             static_cast<unsigned long long>(g_op_launches - rs.prof_op_start),
             rs.prof[0], rs.prof[1], rs.prof[14], rs.prof[16], rs.prof[15],
             rs.prof[2], rs.prof[11], rs.prof[12], rs.prof[13], rs.prof[3],
-            rs.prof[6], rs.prof[18], rs.prof[20], rs.prof[19], rs.prof[21], rs.prof[5]);
+            rs.prof[6], rs.prof[18], rs.prof[20], rs.prof[19], rs.prof[21],
+            rs.prof[33], rs.prof[34], rs.prof[35], rs.prof[36], rs.prof[37], rs.prof[38],
+            rs.prof[5]);
         LOG_INFO(std::string("qwen4_device: ") + buf);
     }
     return true;
