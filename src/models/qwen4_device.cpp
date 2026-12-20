@@ -5124,61 +5124,122 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
         }
     } else {
         int32_t* sidx = static_cast<int32_t*>(rs.gdn_sidx_slot_i32.ptr());
-        const int64_t R64g = R;
-        for (int t = 0; t < steps; ++t) {
-            // Phase 7b: one strided Muls per tensor compacts step t's G
-            // group rows (slot-major stride steps*width) into the step buffer.
+        const int64_t G64 = G, S64 = steps, R64g = R;
+        static const bool use_batch_transpose = []() {
+            const char* e = std::getenv("PROTO_GDN_BATCH_TRANSPOSE");
+            return !e || std::atoi(e) != 0;
+        }();
+        if (use_batch_transpose) {
+            // Phase 10D: 5 pre-loop 3D transposes [G, steps, D] -> [steps, G, D]
+            // into already-free scratch buffers (gdn_bq/bk/rn, gate_b/c_f32),
+            // eliminating 6*(steps-1) strided Muls per GDN layer (~5,400 eager
+            // ops in c=8 batched prefill and 180 ops in pair-G ACLGraph).
             if (!op_muls_v(st, ws,
-                           nd_strided(rs.gdn_l2q.ptr(), {G, kd_l},
-                                      {static_cast<int64_t>(steps) * kd_l, 1},
-                                      {R64g, kd_l}, static_cast<int64_t>(t) * kd_l),
-                           1.0f, nd_dense(rs.gdn_step_q.ptr(), {G, kd_l}), ACL_FLOAT16) ||
+                           nd_strided(rs.gdn_l2q.ptr(), {S64, G64, kd_l},
+                                      {kd_l, S64 * kd_l, 1}, {G64, S64, kd_l}, 0),
+                           1.0f, nd_dense(rs.gdn_bq.ptr(), {S64, G64, kd_l}), ACL_FLOAT16) ||
                 !op_muls_v(st, ws,
-                           nd_strided(rs.gdn_l2k.ptr(), {G, kd_l},
-                                      {static_cast<int64_t>(steps) * kd_l, 1},
-                                      {R64g, kd_l}, static_cast<int64_t>(t) * kd_l),
-                           1.0f, nd_dense(rs.gdn_step_k.ptr(), {G, kd_l}), ACL_FLOAT16) ||
+                           nd_strided(rs.gdn_l2k.ptr(), {S64, G64, kd_l},
+                                      {kd_l, S64 * kd_l, 1}, {G64, S64, kd_l}, 0),
+                           1.0f, nd_dense(rs.gdn_bk.ptr(), {S64, G64, kd_l}), ACL_FLOAT16) ||
                 !op_muls_v(st, ws,
-                           nd_strided(rs.gdn_bv.ptr(), {G, vd_l},
-                                      {static_cast<int64_t>(steps) * vd_l, 1},
-                                      {R64g, vd_l}, static_cast<int64_t>(t) * vd_l),
-                           1.0f, nd_dense(rs.gdn_step_v.ptr(), {G, vd_l}), ACL_FLOAT16) ||
+                           nd_strided(rs.gdn_bv.ptr(), {S64, G64, vd_l},
+                                      {vd_l, S64 * vd_l, 1}, {G64, S64, vd_l}, 0),
+                           1.0f, nd_dense(rs.gdn_rn.ptr(), {S64, G64, vd_l}), ACL_FLOAT16) ||
                 !op_muls_v(st, ws,
-                           nd_strided(rs.gate_beta_f16.ptr(), {G, nv_l},
-                                      {static_cast<int64_t>(steps) * nv_l, 1},
-                                      {R64g, nv_l}, static_cast<int64_t>(t) * nv_l),
-                           1.0f, nd_dense(rs.gdn_step_beta.ptr(), {G, nv_l}), ACL_FLOAT16) ||
+                           nd_strided(rs.gate_beta_f16.ptr(), {S64, G64, nv_l},
+                                      {nv_l, S64 * nv_l, 1}, {G64, S64, nv_l}, 0),
+                           1.0f, nd_dense(rs.gate_b_f32.ptr(), {S64, G64, nv_l}),
+                           ACL_FLOAT16) ||
                 !op_muls_v(st, ws,
-                           nd_strided(rs.gate_d_f32.ptr(), {G, nv_l},
-                                      {static_cast<int64_t>(steps) * nv_l, 1},
-                                      {R64g, nv_l}, static_cast<int64_t>(t) * nv_l),
-                           1.0f, nd_dense(rs.gdn_step_g.ptr(), {G, nv_l}), ACL_FLOAT))
-                return fail(rs, "gdn step compact rows");
-            if (!op_recurrent_gdn_v310(
-                    st, ws, rs.gdn_step_q.ptr(), rs.gdn_step_k.ptr(), rs.gdn_step_v.ptr(),
-                    rs.gdn_step_beta.ptr(), rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
-                    rs.gdn_seq_ones_i32.ptr(), sidx + static_cast<int64_t>(t) * G,
-                    rs.gdn_step_g.ptr(), nullptr, rs.gdn_step_out.ptr(), G, nk_l, nv_l, dh,
-                    rs.slots, G, inv_sqrt_dh))
-                return fail(rs, "recurrent_gdn_v310 rows GM");
-            if (alt_mode && t == 0) {
-                double a0 = rs.profile ? now_ms() : 0.0;
-                if (!op_index_select_rows(
-                        st, ws, rs.gdn_state[static_cast<size_t>(gidx)].ptr(), rs.slots,
-                        gdn_state_elems, ACL_FLOAT16, rs.group_slots_i32.ptr(), G,
-                        rs.alt_gdn[static_cast<size_t>(gidx)].ptr()))
-                    return fail(rs, "alt gdn state gather GM");
-                prof_mark(rs, st, 17, a0);
+                           nd_strided(rs.gate_d_f32.ptr(), {S64, G64, nv_l},
+                                      {nv_l, S64 * nv_l, 1}, {G64, S64, nv_l}, 0),
+                           1.0f, nd_dense(rs.gate_c_f32.ptr(), {S64, G64, nv_l}), ACL_FLOAT))
+                return fail(rs, "gdn batch transpose in rows");
+            for (int t = 0; t < steps; ++t) {
+                const int64_t tg = static_cast<int64_t>(t) * G64;
+                if (!op_recurrent_gdn_v310(
+                        st, ws, off16(rs.gdn_bq.ptr(), tg * kd_l),
+                        off16(rs.gdn_bk.ptr(), tg * kd_l), off16(rs.gdn_rn.ptr(), tg * vd_l),
+                        off16(rs.gate_b_f32.ptr(), tg * nv_l),
+                        rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                        rs.gdn_seq_ones_i32.ptr(), sidx + tg,
+                        off32(rs.gate_c_f32.ptr(), tg * nv_l), nullptr,
+                        off16(rs.gdn_zsig.ptr(), tg * vd_l), G, nk_l, nv_l, dh, rs.slots, G,
+                        inv_sqrt_dh))
+                    return fail(rs, "recurrent_gdn_v310 rows GM");
+                if (alt_mode && t == 0) {
+                    double a0 = rs.profile ? now_ms() : 0.0;
+                    if (!op_index_select_rows(
+                            st, ws, rs.gdn_state[static_cast<size_t>(gidx)].ptr(), rs.slots,
+                            gdn_state_elems, ACL_FLOAT16, rs.group_slots_i32.ptr(), G,
+                            rs.alt_gdn[static_cast<size_t>(gidx)].ptr()))
+                        return fail(rs, "alt gdn state gather GM");
+                    prof_mark(rs, st, 17, a0);
+                }
             }
-            {
-                const int64_t G64 = G, R64 = R, V64 = vd_l;
+            if (!op_muls_v(st, ws,
+                           nd_strided(rs.gdn_zsig.ptr(), {G64, S64, vd_l},
+                                      {vd_l, G64 * vd_l, 1}, {S64, G64, vd_l}, 0),
+                           1.0f, nd_dense(rs.gdn_o_out.ptr(), {G64, S64, vd_l}), ACL_FLOAT16))
+                return fail(rs, "gdn batch transpose out rows");
+        } else {
+            for (int t = 0; t < steps; ++t) {
+                // Phase 7b: one strided Muls per tensor compacts step t's G
+                // group rows (slot-major stride steps*width) into the step buffer.
                 if (!op_muls_v(st, ws,
-                               nd_dense(rs.gdn_step_out.ptr(), {G64, V64}), 1.0f,
-                               nd_strided(rs.gdn_o_out.ptr(), {G64, V64},
-                                          {static_cast<int64_t>(steps) * V64, 1}, {R64, V64},
-                                          static_cast<int64_t>(t) * V64),
-                               ACL_FLOAT16))
-                    return fail(rs, "gdn step out writeback rows");
+                               nd_strided(rs.gdn_l2q.ptr(), {G, kd_l},
+                                          {static_cast<int64_t>(steps) * kd_l, 1},
+                                          {R64g, kd_l}, static_cast<int64_t>(t) * kd_l),
+                               1.0f, nd_dense(rs.gdn_step_q.ptr(), {G, kd_l}), ACL_FLOAT16) ||
+                    !op_muls_v(st, ws,
+                               nd_strided(rs.gdn_l2k.ptr(), {G, kd_l},
+                                          {static_cast<int64_t>(steps) * kd_l, 1},
+                                          {R64g, kd_l}, static_cast<int64_t>(t) * kd_l),
+                               1.0f, nd_dense(rs.gdn_step_k.ptr(), {G, kd_l}), ACL_FLOAT16) ||
+                    !op_muls_v(st, ws,
+                               nd_strided(rs.gdn_bv.ptr(), {G, vd_l},
+                                          {static_cast<int64_t>(steps) * vd_l, 1},
+                                          {R64g, vd_l}, static_cast<int64_t>(t) * vd_l),
+                               1.0f, nd_dense(rs.gdn_step_v.ptr(), {G, vd_l}), ACL_FLOAT16) ||
+                    !op_muls_v(st, ws,
+                               nd_strided(rs.gate_beta_f16.ptr(), {G, nv_l},
+                                          {static_cast<int64_t>(steps) * nv_l, 1},
+                                          {R64g, nv_l}, static_cast<int64_t>(t) * nv_l),
+                               1.0f, nd_dense(rs.gdn_step_beta.ptr(), {G, nv_l}),
+                               ACL_FLOAT16) ||
+                    !op_muls_v(st, ws,
+                               nd_strided(rs.gate_d_f32.ptr(), {G, nv_l},
+                                          {static_cast<int64_t>(steps) * nv_l, 1},
+                                          {R64g, nv_l}, static_cast<int64_t>(t) * nv_l),
+                               1.0f, nd_dense(rs.gdn_step_g.ptr(), {G, nv_l}), ACL_FLOAT))
+                    return fail(rs, "gdn step compact rows");
+                if (!op_recurrent_gdn_v310(
+                        st, ws, rs.gdn_step_q.ptr(), rs.gdn_step_k.ptr(), rs.gdn_step_v.ptr(),
+                        rs.gdn_step_beta.ptr(), rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                        rs.gdn_seq_ones_i32.ptr(), sidx + static_cast<int64_t>(t) * G,
+                        rs.gdn_step_g.ptr(), nullptr, rs.gdn_step_out.ptr(), G, nk_l, nv_l, dh,
+                        rs.slots, G, inv_sqrt_dh))
+                    return fail(rs, "recurrent_gdn_v310 rows GM");
+                if (alt_mode && t == 0) {
+                    double a0 = rs.profile ? now_ms() : 0.0;
+                    if (!op_index_select_rows(
+                            st, ws, rs.gdn_state[static_cast<size_t>(gidx)].ptr(), rs.slots,
+                            gdn_state_elems, ACL_FLOAT16, rs.group_slots_i32.ptr(), G,
+                            rs.alt_gdn[static_cast<size_t>(gidx)].ptr()))
+                        return fail(rs, "alt gdn state gather GM");
+                    prof_mark(rs, st, 17, a0);
+                }
+                {
+                    const int64_t R64 = R, V64 = vd_l;
+                    if (!op_muls_v(st, ws,
+                                   nd_dense(rs.gdn_step_out.ptr(), {G64, V64}), 1.0f,
+                                   nd_strided(rs.gdn_o_out.ptr(), {G64, V64},
+                                              {static_cast<int64_t>(steps) * V64, 1},
+                                              {R64, V64}, static_cast<int64_t>(t) * V64),
+                                   ACL_FLOAT16))
+                        return fail(rs, "gdn step out writeback rows");
+                }
             }
         }
     }
