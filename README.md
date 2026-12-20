@@ -95,7 +95,7 @@ Useful options / environment variables:
 - `--enable-thinking <0|1>`, `--reasoning-effort off|low|high|xhigh`, `--api-key`, `--no-cors`, `--min-p`, `--repeat-penalty`
 - `--spec-k 0` — disable MTP (plain continuous batching; graph default becomes `1,8`, no pair graph)
 - `--spec-k 2|3` (or `PROTO_SCHED=0`) — legacy serial spec path; scheduler treats K≠1 as plain
-- `PROTO_GRAPH_SIZES`, `PROTO_PAIR_GRAPH`, `PROTO_PREFILL_CHUNK` (32), `PROTO_DUMMY_CAP` (1024), `PROTO_SCHED_TRACE=1` (wave/prefill/acceptance trace), `PROTO_DEVICE_PROFILE=1` (stage profile, disables ACLGraph), `PROTO_ACLGRAPH=0` (eager)
+- `PROTO_GRAPH_SIZES`, `PROTO_PAIR_GRAPH`, `PROTO_PREFILL_CHUNK` (32), `PROTO_DUMMY_CAP` (1024), `PROTO_SCHED_TRACE=1` (wave/prefill/acceptance trace), `PROTO_SCHED_STATUS_MS` (status line interval, default 5000; prefill progress lines ~1/s), `PROTO_SCHED_LOG=0` (disable scheduler status logs), `PROTO_DEVICE_PROFILE=1` (stage profile, disables ACLGraph), `PROTO_ACLGRAPH=0` (eager)
 
 ## Performance (final, T-47)
 

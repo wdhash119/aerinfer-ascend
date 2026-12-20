@@ -77,6 +77,15 @@ double ms_since(const std::chrono::steady_clock::time_point& t0) {
         .count();
 }
 
+std::string fmt_rate(double rate) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "%.1f", rate);
+    return b;
+}
+
+// Minimum spacing between prefill progress lines (per request / batch).
+constexpr double kPrefillLogMs = 1000.0;
+
 std::string join_ints(const std::vector<int>& v, size_t n) {
     std::string s;
     for (size_t i = 0; i < n && i < v.size(); ++i) {
@@ -131,6 +140,7 @@ struct Scheduler::Impl {
         int spec_drafts[8] = {-1, -1, -1, -1, -1, -1, -1, -1};  // K-step drafts (Phase 13)
         int spec_draft_row = -1;          // row in Phase-8c batched draft outputs
         std::chrono::steady_clock::time_point t_admit{}, t_first_tok{};
+        std::chrono::steady_clock::time_point t_last_pf_log{};  // prefill progress log throttle
         bool has_first_tok = false;
         int64_t spec_drafted = 0, spec_accepted = 0;
     };
@@ -166,8 +176,11 @@ struct Scheduler::Impl {
     bool mtp_chain_ = true;        // Phase 12B: chained D2D MTP draft (PROTO_MTP_CHAIN=0|1)
     bool trace = false;      // PROTO_SCHED_TRACE=1
     bool status_log_ = true; // PROTO_SCHED_LOG=0 to disable
+    int status_interval_ms_ = 5000;  // PROTO_SCHED_STATUS_MS (default 5000)
     std::chrono::steady_clock::time_point last_status_t_{};
     int64_t status_decode_toks_ = 0, status_drafted_ = 0, status_accepted_ = 0;
+    int64_t status_prefill_toks_ = 0;
+    std::chrono::steady_clock::time_point last_pf_batch_log_t_{};
     int prefill_cursor = 0;  // round-robin cursor over slots for prefill chunks
 
     std::vector<int> free_slots;  // ascending: smallest slot id reused first
@@ -310,7 +323,10 @@ struct Scheduler::Impl {
         }
         trace = env_is_one("PROTO_SCHED_TRACE");
         if (const char* sl = std::getenv("PROTO_SCHED_LOG")) status_log_ = (std::atoi(sl) != 0);
+        status_interval_ms_ = parse_int_env("PROTO_SCHED_STATUS_MS", 5000);
+        if (status_interval_ms_ < 100) status_interval_ms_ = 5000;
         last_status_t_ = std::chrono::steady_clock::now();
+        last_pf_batch_log_t_ = last_status_t_;
 
         // Reserve persistent buffers once (steady-state waves never allocate).
         prefill_toks_.reserve(256);
@@ -614,6 +630,7 @@ struct Scheduler::Impl {
             }
             r->slot = slot;
             r->t_admit = std::chrono::steady_clock::now();
+            r->t_last_pf_log = r->t_admit;
             r->has_first_tok = false; r->spec_drafted = 0; r->spec_accepted = 0;
             r->prefill_done = 0;
             r->prefill_finished = false;
@@ -648,6 +665,12 @@ struct Scheduler::Impl {
                 char buf[256];
                 std::snprintf(buf, sizeof(buf), "sched: admit req=%llu slot=%d prompt=%d max_new=%d temp=%.2f spec=%d active=%zu", (unsigned long long)r->id, slot, r->prompt_len, r->params.max_tokens, r->params.temperature, r->spec_eligible ? 1 : 0, active.size() + 1);
                 LOG_INFO(buf);
+            }
+            if (active.empty()) {
+                // Start a fresh status window at admission so an idle gap does
+                // not skew the first rate sample or emit a premature line.
+                last_status_t_ = std::chrono::steady_clock::now();
+                status_decode_toks_ = status_drafted_ = status_accepted_ = status_prefill_toks_ = 0;
             }
             if (trace) {
                 LOG_INFO("sched trace: admit req=" + std::to_string(r->id) + " slot=" +
@@ -799,7 +822,7 @@ struct Scheduler::Impl {
         r.prefill_finished = true;
         if (status_log_) {
             double ms = ms_since(r.t_admit), tps = ms > 0 ? r.prompt_len * 1e3 / ms : 0;
-            char b[200]; std::snprintf(b, 200, "sched: prefill req=%llu slot=%d toks=%d %.1fms (%.1f tok/s)", (unsigned long long)r.id, r.slot, r.prompt_len, ms, tps);
+            char b[200]; std::snprintf(b, 200, "sched: prefill done req=%llu slot=%d toks=%d %.1fms (avg %.1f tok/s)", (unsigned long long)r.id, r.slot, r.prompt_len, ms, tps);
             LOG_INFO(b);
         }
         if (r.should_abort && r.should_abort()) {
@@ -915,6 +938,31 @@ struct Scheduler::Impl {
                                       multi_tmp_.begin() + static_cast<long>(base),
                                       multi_tmp_.begin() + static_cast<long>(base + stride_w));
             }
+        }
+        status_prefill_toks_ += R;
+        if (status_log_) {
+            const auto now_pf = std::chrono::steady_clock::now();
+            const double since_log_ms =
+                std::chrono::duration<double, std::milli>(now_pf - last_pf_batch_log_t_)
+                    .count();
+            if (since_log_ms >= kPrefillLogMs) {
+                last_pf_batch_log_t_ = now_pf;
+                const double rate = fwd_ms > 0 ? static_cast<double>(R) * 1e3 / fwd_ms : 0.0;
+                std::string line = "sched: prefill batch slots=[" +
+                    join_ints(one_slot_, one_slot_.size()) + "] steps=" + std::to_string(steps) +
+                    " rows=" + std::to_string(R) + " " +
+                    std::to_string(static_cast<long long>(fwd_ms)) + "ms (" + fmt_rate(rate) +
+                    " tok/s)";
+                for (int g = 0; g < G; ++g) {
+                    Req& r = *grp[static_cast<size_t>(g)];
+                    line += " | req=" + std::to_string(r.id) + " " +
+                            std::to_string(r.prefill_done) + "/" + std::to_string(r.prompt_len);
+                }
+                LOG_INFO(line);
+            }
+        }
+        for (int g = 0; g < G; ++g) {
+            Req& r = *grp[static_cast<size_t>(g)];
             if (r.prefill_done >= r.prompt_len) {
                 finish_prefill_req(r, std::move(rows[static_cast<size_t>(g)]));
             }
@@ -955,12 +1003,31 @@ struct Scheduler::Impl {
                                      std::to_string(rows.size()) + " rows for 1 group");
         }
         r.prefill_done += n;
+        status_prefill_toks_ += n;
         if (want_multi) {
             const size_t got = static_cast<size_t>(n) * static_cast<size_t>(W_);
             r.prompt_multi.insert(r.prompt_multi.end(), multi_tmp_.begin(),
                                   multi_tmp_.begin() + static_cast<long>(got));
         }
         const bool prefill_done = (r.prefill_done >= r.prompt_len);
+        if (status_log_ && !prefill_done) {
+            const auto now_pf = std::chrono::steady_clock::now();
+            const double since_log_ms =
+                std::chrono::duration<double, std::milli>(now_pf - r.t_last_pf_log).count();
+            if (since_log_ms >= kPrefillLogMs) {
+                r.t_last_pf_log = now_pf;
+                const double chunk_rate = fwd_ms > 0 ? n * 1e3 / fwd_ms : 0.0;
+                const double avg_ms = ms_since(r.t_admit);
+                const double avg_rate = avg_ms > 0 ? r.prefill_done * 1e3 / avg_ms : 0.0;
+                char b[240];
+                std::snprintf(b, sizeof(b),
+                              "sched: prefill req=%llu slot=%d %d/%d (%.0f%%) chunk=%d %.0fms (%s tok/s) avg=%.1f tok/s",
+                              (unsigned long long)r.id, r.slot, r.prefill_done, r.prompt_len,
+                              100.0 * r.prefill_done / r.prompt_len, n, fwd_ms,
+                              fmt_rate(chunk_rate).c_str(), avg_rate);
+                LOG_INFO(b);
+            }
+        }
         if (trace) {
             LOG_INFO("sched trace: prefill req=" + std::to_string(r.id) + " slot=" +
                      std::to_string(r.slot) + " T=" + std::to_string(n) + " pos=" +
@@ -1718,12 +1785,22 @@ struct Scheduler::Impl {
         if (!status_log_) return;
         auto now = std::chrono::steady_clock::now();
         double ms = std::chrono::duration<double, std::milli>(now - last_status_t_).count();
-        if (ms < 1000.0) return;
+        if (ms < static_cast<double>(status_interval_ms_)) return;
         last_status_t_ = now;
-        if (active.empty()) { status_decode_toks_ = status_drafted_ = status_accepted_ = 0; return; }
+        if (active.empty()) {
+            status_decode_toks_ = status_drafted_ = status_accepted_ = status_prefill_toks_ = 0;
+            return;
+        }
         int np = 0, nd = 0; for (auto& rp : active) if (!rp->finished) (!rp->prefill_finished ? ++np : ++nd);
-        char b[220]; std::snprintf(b, 220, "sched: status active=%zu prefill=%d decode=%d | %.1f tok/s (tpot=%.1fms) | mtp_acc=%.1f%%", active.size(), np, nd, status_decode_toks_*1e3/ms, status_decode_toks_?ms/status_decode_toks_:0, status_drafted_?100.0*status_accepted_/status_drafted_:0);
-        LOG_INFO(b); status_decode_toks_ = status_drafted_ = status_accepted_ = 0;
+        char b[320];
+        std::snprintf(b, sizeof(b),
+                      "sched: status active=%zu prefill=%d decode=%d | prefill %.1f tok/s | decode %.1f tok/s (tpot=%.1fms) | mtp_acc=%.1f%%",
+                      active.size(), np, nd, status_prefill_toks_ * 1e3 / ms,
+                      status_decode_toks_ * 1e3 / ms,
+                      status_decode_toks_ ? ms / status_decode_toks_ : 0.0,
+                      status_drafted_ ? 100.0 * status_accepted_ / status_drafted_ : 0.0);
+        LOG_INFO(b);
+        status_decode_toks_ = status_drafted_ = status_accepted_ = status_prefill_toks_ = 0;
     }
     void reap_finished() {
         for (auto it = active.begin(); it != active.end();) {
