@@ -119,7 +119,7 @@ constexpr int kBatchT = 2;
 // to 32 rows). Only scratch/staging capacities scale with this constant.
 constexpr int kMaxBatch = 32;
 // Phase 7 Core-2: per-group rollback alt state (up to 4 pair-verify groups).
-constexpr int kAltGroups = 4;
+constexpr int kAltGroups = 8;
 
 // Row source descriptor for load-time packing: row `row` of tensor `t` (all
 // zeros when t == nullptr); optional col_map selects K columns of the row.
@@ -542,11 +542,13 @@ struct RankState {
     AclGraphHandle graphB;      // Phase 6 multi-slot batch bucket (rows = slots 0..Wb-1)
     bool graphB_valid = false;
     uint64_t captured_opsB = 0;
-    // Phase 7 Core-2: pair-4 dynamic-slot verify graph (PROTO_PAIR_GRAPH=1,
-    // PROTO_GRAPH_SIZES batch bucket 8, G=4 x 2 tokens).
+    // Phase 7/10: dynamic-slot pair-G verify graph (PROTO_PAIR_GRAPH=1,
+    // G in {2, 4, 8} x 2 tokens; lazily re-captured if G changes to stay within
+    // the 310P 2-graph hardware limit).
     AclGraphHandle graphP;
     bool graphP_valid = false;
     bool graphP_has_topk = false;
+    int graphP_G = 0;
     uint64_t captured_opsP = 0;
     int graphP_stack_cur = 0;  // final multi-stack buffer index of the captured body
     // snapshot buffers for batch-graph capture (slots x state full copy; only
@@ -745,8 +747,8 @@ struct DeviceQwen4Executor::Impl {
                         has_bucket2 = true;
                     }
                     if (batch_bucket > slots) {
-                        if (want_pair_graph && batch_bucket == 8 && slots >= kAltGroups) {
-                            // pair-4 needs 4 distinct slots (not 8)
+                        if (want_pair_graph && batch_bucket == 8 && slots >= 2) {
+                            // pair-G needs at least 2 distinct slots
                         } else {
                             LOG_WARN("qwen4_device: batch graph width " +
                                      std::to_string(batch_bucket) +
@@ -764,13 +766,13 @@ struct DeviceQwen4Executor::Impl {
                 }
             }
             if (want_pair_graph) {
-                if (batch_bucket == 8 && slots >= kAltGroups) {
+                if (batch_bucket == 8 && slots >= 2) {
                     pair_graph = true;
-                    LOG_INFO("qwen4_device: PROTO_PAIR_GRAPH=1 -> pair-4 dynamic-slot verify "
-                             "graph on bucket 8 (plain batch graph disabled)");
+                    LOG_INFO("qwen4_device: PROTO_PAIR_GRAPH=1 -> pair-G (G=2/4/8) dynamic-slot "
+                             "verify graph on bucket 8 (plain batch graph disabled)");
                 } else {
                     LOG_WARN("qwen4_device: PROTO_PAIR_GRAPH=1 requires PROTO_GRAPH_SIZES "
-                             "batch bucket 8 and slots>=4; pair graph disabled (eager "
+                             "batch bucket 8 and slots>=2; pair graph disabled (eager "
                              "pair path)");
                 }
             }
@@ -1135,7 +1137,7 @@ struct DeviceQwen4Executor::Impl {
     bool gdn_forward_T(RankState& rs, int r, int gidx, void* x, int Tb, aclrtStream st,
                        DevWorkspace& ws);
     bool qsa_forward_core_T(RankState& rs, int r, const QsaDevW& qw, DevMem& kvk, DevMem& kvv,
-                            void* x, int Tb, aclrtStream st, DevWorkspace& ws);
+                            void* x, int Tb, int Sm_eff, aclrtStream st, DevWorkspace& ws);
     bool moe_w4a8_forward_T(RankState& rs, int r, uint32_t L, void* x, int Tb,
                             aclrtStream st, DevWorkspace& ws);
     bool ple_token_math(RankState& rs, aclrtStream st, DevWorkspace& ws, void* stack_row,
@@ -1194,9 +1196,10 @@ struct DeviceQwen4Executor::Impl {
     void slot_step_forward(int slot, int token, int pos, bool compute_head,
                            std::vector<float>* out_logits_row, float* multi_out);
     bool ple_device_inject_T(RankState& rs, aclrtStream st, DevWorkspace& ws, int Tb);
-    bool w4a8_layer_body_T(RankState& rs, int r, int L, int Tb, aclrtStream st,
+    bool w4a8_layer_body_T(RankState& rs, int r, int L, int Tb, int Sm_eff, aclrtStream st,
                            DevWorkspace& ws);
-    bool w4a8_full_body_T(RankState& rs, int r, int Tb, aclrtStream st, DevWorkspace& ws);
+    bool w4a8_full_body_T(RankState& rs, int r, int Tb, int Sm_eff, aclrtStream st,
+                          DevWorkspace& ws);
     void run_batch_forward(const std::vector<int>& ids, int pos0, int Tb, bool all_logits,
                            std::vector<float>* out_logits, std::vector<float>* multi_out,
                            bool record_checkpoints, std::vector<int>* argmax_out = nullptr);
@@ -1204,7 +1207,8 @@ struct DeviceQwen4Executor::Impl {
     void fill_mask_kv_host(int pos, float* mask_dst, int32_t* kv_dst);
     void fill_embed_host(int token, uint16_t* dst);
     void fill_ple_host(int token, const std::vector<int>& hist, uint16_t* ple_dst);
-    void prepare_batch_host(const std::vector<int>& ids, int pos0, int Tb, bool need_ple);
+    void prepare_batch_host(const std::vector<int>& ids, int pos0, int Tb, bool need_ple,
+                            int Sm_eff);
     bool gdn_forward(RankState& rs, int r, int gidx, void* x, aclrtStream st,
                      DevWorkspace& ws);
     bool qsa_forward(RankState& rs, int r, int qidx, void* x, aclrtStream st,
@@ -1217,9 +1221,9 @@ struct DeviceQwen4Executor::Impl {
     // right after the QSA K/V scatter. `slots_host` holds G slot ids read-only
     // for the QSA attention block addressing (not captured into any graph).
     bool mtp_qsa_rows(RankState& rs, int r, void* x, int G, const int* slots_host,
-                      bool kv_only, aclrtStream st, DevWorkspace& ws);
+                      bool kv_only, int Sm_eff, aclrtStream st, DevWorkspace& ws);
     bool mtp_cell_body_batch(RankState& rs, int r, int G, const int* slots_host,
-                             bool kv_only, aclrtStream st, DevWorkspace& ws,
+                             bool kv_only, int Sm_eff, aclrtStream st, DevWorkspace& ws,
                              int& final_stack);
     bool ple_device_inject(RankState& rs, aclrtStream st, DevWorkspace& ws);
     bool w4a8_layer_body(RankState& rs, int r, int L, int pos, aclrtStream st,
@@ -2649,7 +2653,7 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core(RankState& rs, int r, const Qsa
 
 bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const QsaDevW& qw,
                                                    DevMem& kvk, DevMem& kvv, void* x, int Tb,
-                                                   aclrtStream st, DevWorkspace& ws) {
+                                                   int Sm_eff, aclrtStream st, DevWorkspace& ws) {
     const int nq_l = rs.nq_l, nkv_l = rs.nkv_l, hd = rs.hd_q, Gq = rs.G_q;
     const int qdim_l = rs.qdim_l, kvdim_l = rs.kvdim_l, Nqkv = rs.qkv_rows;
     if (!matmul_run(rs, st, ws, qw.qkv, x, rs.qkv_out.ptr(), Tb)) return false;
@@ -2691,12 +2695,11 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const Q
                 kv_upd_dims))
             return fail(rs, "scatter kv v T");
     }
-    const int S = max_seq;
+    const int S = Sm_eff;
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
     if (nkv_l == 1) {
-        // TP=2 (single local KV head): all Tb*Gq query rows share one KV head and
-        // the per-token mask blocks are contiguous [Tb, Gq, S] -> one BMM /
-        // softmax chain for the whole batch instead of Tb separate chains.
+        // TP=2 (single local KV head): slot 0's [0..S-1] is contiguous at
+        // offset 0 of kvk/kvv, so windowed S=Sm_eff reads directly in place.
         const int64_t Mrows = static_cast<int64_t>(Tb) * Gq;
         if (!op_bmm(st, ws, rs.q_rope_b.ptr(), kvk.ptr(), rs.scores_f16.ptr(), 1, Mrows, hd,
                     S, true, ACL_FLOAT16))
@@ -2729,7 +2732,7 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const Q
                 void* qgrp =
                     off16(rs.q_rope_b.ptr(), qoff + static_cast<int64_t>(lkh) * Gq * hd);
                 const size_t blk = (static_cast<size_t>(lkh) * static_cast<size_t>(rs.slots)) *
-                                   static_cast<size_t>(S) * static_cast<size_t>(hd) * 2u;
+                                   static_cast<size_t>(max_seq) * static_cast<size_t>(hd) * 2u;
                 uint8_t* kcache = static_cast<uint8_t*>(kvk.ptr()) + blk;
                 uint8_t* vcache = static_cast<uint8_t*>(kvv.ptr()) + blk;
                 if (!op_bmm(st, ws, qgrp, kcache, rs.scores_f16.ptr(), 1, Gq, hd, S, true,
@@ -2868,13 +2871,13 @@ bool DeviceQwen4Executor::Impl::mtp_cell_body(RankState& rs, int r, aclrtStream 
 // (the warm fast path only needs the MTP KV state). Block addressing uses the
 // host slot ids (eager only; never captured into a graph).
 bool DeviceQwen4Executor::Impl::mtp_qsa_rows(RankState& rs, int r, void* x, int G,
-                                             const int* slots_host, bool kv_only,
+                                             const int* slots_host, bool kv_only, int Sm_eff,
                                              aclrtStream st, DevWorkspace& ws) {
     const QsaDevW& qw = rs.mtp_qsa;
     const int nq_l = rs.nq_l, nkv_l = rs.nkv_l, hd = rs.hd_q, Gq = rs.G_q;
     const int qdim_l = rs.qdim_l, kvdim_l = rs.kvdim_l, Nqkv = rs.qkv_rows;
     const int nslots = rs.slots;
-    const int Sm = max_seq;
+    const int Sm = Sm_eff;
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
     double pprev = rs.profile ? now_ms() : 0.0;
     if (!matmul_run(rs, st, ws, qw.qkv, x, rs.qkv_out.ptr(), G)) return false;
@@ -2908,7 +2911,7 @@ bool DeviceQwen4Executor::Impl::mtp_qsa_rows(RankState& rs, int r, void* x, int 
                 hd, false, ACL_FLOAT16))
         return fail(rs, "bmm(rope k mtp batch)");
     prof_mark(rs, st, 27, pprev);  // mtp qsa dense: qkv/norm/rope
-    const std::vector<int64_t> kv_var_dims = {nkv_l, nslots, Sm, hd};
+    const std::vector<int64_t> kv_var_dims = {nkv_l, nslots, max_seq, hd};
     if (!op_scatter_nd_update_fp16(
             st, ws, rs.mtp_kv_k.ptr(), kv_var_dims, rs.kv_idx_i32.ptr(),
             {static_cast<int64_t>(G) * nkv_l, 3}, rs.k_rope_b.ptr(),
@@ -2933,7 +2936,7 @@ bool DeviceQwen4Executor::Impl::mtp_qsa_rows(RankState& rs, int r, void* x, int 
         return fail(rs, "scatter mtp kv v batch");
     prof_mark(rs, st, 28, pprev);  // mtp qsa KV scatter
     if (kv_only) return true;
-    const int64_t kv_elems = static_cast<int64_t>(Sm) * hd;
+    const int64_t kv_elems = static_cast<int64_t>(max_seq) * hd;
     for (int g = 0; g < G; ++g) {
         const int slot = slots_host[g];
         const int64_t qoff = static_cast<int64_t>(g) * qdim_l;
@@ -3000,7 +3003,7 @@ bool DeviceQwen4Executor::Impl::mtp_qsa_rows(RankState& rs, int r, void* x, int 
 
 bool DeviceQwen4Executor::Impl::mtp_cell_body_batch(RankState& rs, int r, int G,
                                                     const int* slots_host, bool kv_only,
-                                                    aclrtStream st, DevWorkspace& ws,
+                                                    int Sm_eff, aclrtStream st, DevWorkspace& ws,
                                                     int& final_stack) {
     const int Hn = H;
     const int Wn = W;
@@ -3065,7 +3068,8 @@ bool DeviceQwen4Executor::Impl::mtp_cell_body_batch(RankState& rs, int r, int G,
         return false;
     prof_mark(rs, st, 23, pprev);  // mtp hc attn read
     // 6) MTP QSA (batched; kv_only stops after K/V scatter)
-    if (!mtp_qsa_rows(rs, r, rs.hc_mixed.ptr(), G, slots_host, kv_only, st, ws)) return false;
+    if (!mtp_qsa_rows(rs, r, rs.hc_mixed.ptr(), G, slots_host, kv_only, Sm_eff, st, ws))
+        return false;
     prof_mark(rs, st, 24, pprev);  // mtp qsa total
     if (kv_only) {
         final_stack = 0;
@@ -3953,21 +3957,34 @@ void DeviceQwen4Executor::Impl::prepare_token_host(int token, int pos, bool need
 }
 
 void DeviceQwen4Executor::Impl::prepare_batch_host(const std::vector<int>& ids, int pos0, int Tb,
-                                                   bool need_ple) {
+                                                   bool need_ple, int Sm_eff) {
     std::vector<int> hist = slot_seq_ids[0];
     hist.reserve(hist.size() + static_cast<size_t>(Tb));
+    const float neg = -1.0e9f;
     for (int t = 0; t < Tb; ++t) {
         const int token = ids[static_cast<size_t>(t)];
+        const int pos = pos0 + t;
         fill_embed_host(token, embed_host.data() + static_cast<size_t>(t) * static_cast<size_t>(W));
-        fill_rope_host(pos0 + t, rope_host.data() +
-                                     static_cast<size_t>(t) * static_cast<size_t>(hd_q) *
-                                         static_cast<size_t>(hd_q));
-        fill_mask_kv_host(pos0 + t,
-                          attn_mask_host.data() +
-                              static_cast<size_t>(t) * static_cast<size_t>(G_q) *
-                                  static_cast<size_t>(max_seq),
-                          kv_idx_host.data() +
-                              static_cast<size_t>(t) * static_cast<size_t>(nkv_local) * 3u);
+        fill_rope_host(pos, rope_host.data() +
+                                static_cast<size_t>(t) * static_cast<size_t>(hd_q) *
+                                    static_cast<size_t>(hd_q));
+        const int upto = (pos < Sm_eff) ? pos : Sm_eff - 1;
+        float* mask_dst = attn_mask_host.data() +
+                          static_cast<size_t>(t) * static_cast<size_t>(G_q) *
+                              static_cast<size_t>(Sm_eff);
+        for (int gq = 0; gq < G_q; ++gq) {
+            float* row = mask_dst + static_cast<size_t>(gq) * static_cast<size_t>(Sm_eff);
+            for (int sp = 0; sp <= upto; ++sp) row[sp] = 0.0f;
+            for (int sp = upto + 1; sp < Sm_eff; ++sp) row[sp] = neg;
+        }
+        for (int h = 0; h < nkv_local; ++h) {
+            int32_t* idx = kv_idx_host.data() +
+                           static_cast<size_t>(t) * static_cast<size_t>(nkv_local) * 3u +
+                           static_cast<size_t>(h) * 3u;
+            idx[0] = h;
+            idx[1] = 0;
+            idx[2] = pos;
+        }
         if (need_ple && ple_enabled) {
             fill_ple_host(token, hist,
                           ple_emb_host.data() +
@@ -4491,7 +4508,7 @@ bool DeviceQwen4Executor::Impl::w4a8_full_body(RankState& rs, int r, int pos, ac
 // Phase 5B: batched T=2 body (M=Tb dense matmuls, per-token elementwise/
 // attention/state updates, one AllReduce of Tb*H per mixer/MoE layer).
 bool DeviceQwen4Executor::Impl::w4a8_layer_body_T(RankState& rs, int r, int L, int Tb,
-                                                  aclrtStream st, DevWorkspace& ws) {
+                                                  int Sm_eff, aclrtStream st, DevWorkspace& ws) {
     const bool is_qsa = layer_qsa_idx[static_cast<size_t>(L)] >= 0;
     const int li = is_qsa ? layer_qsa_idx[static_cast<size_t>(L)]
                           : layer_gdn_idx[static_cast<size_t>(L)];
@@ -4509,8 +4526,8 @@ bool DeviceQwen4Executor::Impl::w4a8_layer_body_T(RankState& rs, int r, int L, i
     if (is_qsa) {
         if (!qsa_forward_core_T(rs, r, rs.qsa[static_cast<size_t>(li)],
                                 rs.kv_k[static_cast<size_t>(li)],
-                                rs.kv_v[static_cast<size_t>(li)], rs.hc_mixed.ptr(), Tb, st,
-                                ws))
+                                rs.kv_v[static_cast<size_t>(li)], rs.hc_mixed.ptr(), Tb, Sm_eff,
+                                st, ws))
             return false;
         prof_mark(rs, st, 2, prev);
     } else {
@@ -4538,8 +4555,8 @@ bool DeviceQwen4Executor::Impl::w4a8_layer_body_T(RankState& rs, int r, int L, i
     return true;
 }
 
-bool DeviceQwen4Executor::Impl::w4a8_full_body_T(RankState& rs, int r, int Tb, aclrtStream st,
-                                                 DevWorkspace& ws) {
+bool DeviceQwen4Executor::Impl::w4a8_full_body_T(RankState& rs, int r, int Tb, int Sm_eff,
+                                                 aclrtStream st, DevWorkspace& ws) {
     if (!op_muls(st, ws, rs.embed_stage.ptr(), 1.0f, rs.stack_buf[0].ptr(),
                  {static_cast<int64_t>(Tb) * static_cast<int64_t>(W)}, ACL_FLOAT16))
         return fail(rs, "embed stage copy T");
@@ -4551,7 +4568,7 @@ bool DeviceQwen4Executor::Impl::w4a8_full_body_T(RankState& rs, int r, int Tb, a
         rs.prof_op_start = g_op_launches;
     }
     for (int L = 0; L < text_layers; ++L) {
-        if (!w4a8_layer_body_T(rs, r, L, Tb, st, ws)) return false;
+        if (!w4a8_layer_body_T(rs, r, L, Tb, Sm_eff, st, ws)) return false;
     }
     double prev = rs.profile ? now_ms() : 0.0;
     if (!hc_read_T(rs, st, ws, rs.output_hc, false, rs.stack_buf[rs.stack_cur].ptr(),
@@ -5509,27 +5526,31 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
 }
 
 bool DeviceQwen4Executor::Impl::ensure_pair_graph(int G, int Sm_graph) {
-    // Phase 7 Core-2: lazy capture of the pair-4 dynamic-slot verify graph
-    // (G=4 groups x 2 tokens = 8 slot-major rows). Warmup/capture run with the
-    // current call's already-staged buffers (valid distinct slots and legal
-    // positions); full per-slot recurrent/PLE state is snapshotted and restored
-    // around them so the real replay that follows observes the original state.
-    (void)G;
+    // Phase 7/10: lazy capture of the pair-G dynamic-slot verify graph
+    // (G in {2, 4, 8} groups x 2 tokens = 2*G slot-major rows). If G changes,
+    // the previous graphP is destroyed first so we stay within the 310P
+    // 2-graph hardware limit.
     bool need_capture = false;
     for (int r = 0; r < world; ++r) {
-        if (ranks[r] && !ranks[r]->graphP_valid) need_capture = true;
+        if (ranks[r] && (!ranks[r]->graphP_valid || ranks[r]->graphP_G != G)) need_capture = true;
     }
     if (!need_capture) return true;
     tp.run_all([&](int r) {
         RankState& rs = *ranks[r];
         if (rs.err) return;
+        if (rs.graphP_valid) {
+            rs.graphP.destroy();
+            rs.graphP_valid = false;
+            rs.graphP_G = 0;
+        }
         snapshot_states_full_rank(rs, tp.stream(r));
     });
     check_errors("pair graph snapshot");
+    const int R = G * 2;
     tp.run_all([&](int r) {
         RankState& rs = *ranks[r];
         if (rs.err) return;
-        if (!w4a8_full_body_rows(rs, r, 4, 2, 8, Sm_graph, true, true, tp.stream(r),
+        if (!w4a8_full_body_rows(rs, r, G, 2, R, Sm_graph, true, true, tp.stream(r),
                                  tp.workspace(r)))
             rs.err = true;
     });
@@ -5557,7 +5578,7 @@ bool DeviceQwen4Executor::Impl::ensure_pair_graph(int G, int Sm_graph) {
     tp.run_all([&](int r) {
         RankState& rs = *ranks[r];
         if (rs.err) return;
-        if (!w4a8_full_body_rows(rs, r, 4, 2, 8, Sm_graph, true, true, tp.stream(r),
+        if (!w4a8_full_body_rows(rs, r, G, 2, R, Sm_graph, true, true, tp.stream(r),
                                  tp.workspace(r)))
             rs.err = true;
     });
@@ -5572,11 +5593,12 @@ bool DeviceQwen4Executor::Impl::ensure_pair_graph(int G, int Sm_graph) {
         rs.captured_opsP = g_op_launches;
         rs.graphP_stack_cur = rs.stack_cur;
         rs.graphP_has_topk = topk_in_graph && !argmax_dev_disabled.load();
+        rs.graphP_G = G;
         rs.graphP_valid = true;
     });
     check_errors("pair graph end_capture");
-    LOG_INFO(std::string("qwen4_device: pair-4 (G=4, steps=2, Sm=") + std::to_string(Sm_graph) +
-             ") ACLGraph captured per rank in " +
+    LOG_INFO(std::string("qwen4_device: pair-") + std::to_string(G) + " (G=" + std::to_string(G) +
+             ", steps=2, Sm=" + std::to_string(Sm_graph) + ") ACLGraph captured per rank in " +
              std::to_string(static_cast<long long>(now_ms() - t_cap0)) + " ms, " +
              std::to_string(ranks[0] ? ranks[0]->captured_opsP : 0ull) +
              " device op launches");
@@ -5610,8 +5632,9 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
     }
     const int Sm_graph =
         (pair_kv_window > 0 && pair_kv_window < max_seq) ? pair_kv_window : max_seq;
+    const bool valid_pair_g = (G == 2 || G == 4 || G == 8);
     const bool use_pair_graph = allow_pair_graph && alt_mode && pair_graph && graph_active &&
-                                G == kAltGroups && steps == 2 && max_pos < Sm_graph;
+                                valid_pair_g && steps == 2 && max_pos < Sm_graph;
     int Sm_eff = max_seq;
     if (use_pair_graph) {
         Sm_eff = Sm_graph;
@@ -6216,6 +6239,18 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
     // batched body on every T=2 run, so record_checkpoints needs no extra work.
     (void)record_checkpoints;
     const bool dev_argmax = (argmax_out != nullptr) && (out_logits == nullptr) && all_logits;
+    const int max_pos = pos0 + Tb - 1;
+    const int Sm_graph =
+        (pair_kv_window > 0 && pair_kv_window < max_seq) ? pair_kv_window : max_seq;
+    const bool use_graph = graph_active && has_bucket2 && t2_graph && (max_pos < Sm_graph);
+    int Sm_eff = max_seq;
+    if (use_graph) {
+        Sm_eff = Sm_graph;
+    } else {
+        Sm_eff = ((max_pos + 1 + 63) / 64) * 64;
+        if (Sm_eff < 64) Sm_eff = 64;
+        if (Sm_eff > max_seq) Sm_eff = max_seq;
+    }
     // Pre-sync allows the host staging buffers to be refreshed safely.
     tp.run_all([&](int r) {
         RankState& rs = *ranks[r];
@@ -6223,7 +6258,7 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
         if (aclrtSynchronizeStream(tp.stream(r)) != ACL_SUCCESS) fail(rs, "pre-batch sync");
     });
     check_errors("pre-batch sync");
-    prepare_batch_host(ids, pos0, Tb, ple_enabled);
+    prepare_batch_host(ids, pos0, Tb, ple_enabled, Sm_eff);
     tp.run_all([&](int r) {
         RankState& rs = *ranks[r];
         if (rs.err) return;
@@ -6252,7 +6287,7 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
         if (!rs.attn_mask_dev.copy_h2d_async(
                 attn_mask_host.data(),
                 static_cast<size_t>(Tb) * static_cast<size_t>(G_q) *
-                    static_cast<size_t>(max_seq) * 4u,
+                    static_cast<size_t>(Sm_eff) * 4u,
                 st)) {
             fail(rs, "staging mask h2d T");
             return;
@@ -6269,7 +6304,6 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
     // (alt_gconv/alt_gdn/alt_ple_hist hold the post-token-0 state for keep=1;
     // the live state is post-token-1 for keep=2), so no per-verify state
     // snapshot copies are needed here.
-    const bool use_graph = graph_active && has_bucket2 && t2_graph;
     if (use_graph) {
         bool need_capture = false;
         for (int r = 0; r < world; ++r) {
@@ -6286,7 +6320,8 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
                 RankState& rs = *ranks[r];
                 if (rs.err) return;
                 aclrtStream st = tp.stream(r);
-                if (!w4a8_full_body_T(rs, r, kBatchT, st, tp.workspace(r))) rs.err = true;
+                if (!w4a8_full_body_T(rs, r, kBatchT, Sm_graph, st, tp.workspace(r)))
+                    rs.err = true;
             });
             check_errors("T2 graph warmup");
             tp.run_all([&](int r) {
@@ -6314,7 +6349,8 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
                 RankState& rs = *ranks[r];
                 if (rs.err) return;
                 aclrtStream st = tp.stream(r);
-                if (!w4a8_full_body_T(rs, r, kBatchT, st, tp.workspace(r))) rs.err = true;
+                if (!w4a8_full_body_T(rs, r, kBatchT, Sm_graph, st, tp.workspace(r)))
+                    rs.err = true;
             });
             check_errors("T2 graph capture body");
             tp.run_all([&](int r) {
@@ -6330,7 +6366,7 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
             });
             check_errors("T2 graph end_capture");
             LOG_INFO(std::string("qwen4_device: T=") + std::to_string(kBatchT) +
-                     " ACLGraph captured per rank in " +
+                     " (Sm=" + std::to_string(Sm_graph) + ") ACLGraph captured per rank in " +
                      std::to_string(static_cast<long long>(now_ms() - t_cap0)) + " ms, " +
                      std::to_string(ranks[0] ? ranks[0]->captured_ops2 : 0ull) +
                      " device op launches" +
@@ -6404,7 +6440,7 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
             aclrtStream st = tp.stream(r);
             rs.argmax_call_ok = false;
             rs.argmax_full_copied = false;
-            if (!w4a8_full_body_T(rs, r, Tb, st, tp.workspace(r))) {
+            if (!w4a8_full_body_T(rs, r, Tb, Sm_eff, st, tp.workspace(r))) {
                 rs.err = true;
                 return;
             }
@@ -7779,6 +7815,15 @@ void DeviceQwen4Executor::Impl::mtp_cells_batch_impl(
             im.fail(rs, "mtp batch pre-sync");
     });
     im.check_errors("mtp batch pre-sync");
+    int max_pos = 0;
+    for (int g = 0; g < G; ++g) {
+        if (cell_positions[static_cast<size_t>(g)] > max_pos)
+            max_pos = cell_positions[static_cast<size_t>(g)];
+    }
+    int Sm_eff = ((max_pos + 1 + 63) / 64) * 64;
+    if (Sm_eff < 64) Sm_eff = 64;
+    if (Sm_eff > im.max_seq) Sm_eff = im.max_seq;
+    const float neg = -1.0e9f;
     const TensorView* emb = im.tensor_of("token_embd.weight");
     if (im.tmp_row_f32.size() < static_cast<size_t>(im.H))
         im.tmp_row_f32.resize(static_cast<size_t>(im.H));
@@ -7797,13 +7842,17 @@ void DeviceQwen4Executor::Impl::mtp_cells_batch_impl(
         im.fill_rope_host(pos, im.rope_host.data() +
                                    static_cast<size_t>(g) * static_cast<size_t>(im.hd_q) *
                                        static_cast<size_t>(im.hd_q));
-        im.fill_mask_kv_host(
-            pos,
-            im.attn_mask_host.data() + static_cast<size_t>(g) *
-                                           static_cast<size_t>(im.G_q) *
-                                           static_cast<size_t>(im.max_seq),
-            im.kv_idx_host.data() + static_cast<size_t>(g) *
-                                        static_cast<size_t>(im.nkv_local) * 3u);
+        if (!kv_only) {
+            const int upto = (pos < Sm_eff) ? pos : Sm_eff - 1;
+            float* mask_dst = im.attn_mask_host.data() +
+                              static_cast<size_t>(g) * static_cast<size_t>(im.G_q) *
+                                  static_cast<size_t>(Sm_eff);
+            for (int gq = 0; gq < im.G_q; ++gq) {
+                float* row = mask_dst + static_cast<size_t>(gq) * static_cast<size_t>(Sm_eff);
+                for (int sp = 0; sp <= upto; ++sp) row[sp] = 0.0f;
+                for (int sp = upto + 1; sp < Sm_eff; ++sp) row[sp] = neg;
+            }
+        }
         for (int h = 0; h < im.nkv_local; ++h) {
             int32_t* idx = im.kv_idx_host.data() +
                            static_cast<size_t>(g) * static_cast<size_t>(im.nkv_local) * 3u +
@@ -7819,6 +7868,12 @@ void DeviceQwen4Executor::Impl::mtp_cells_batch_impl(
         if (rs.err) return;
         aclrtStream st = im.tp.stream(r);
         const double st_l0 = rs.profile ? now_ms() : 0.0;
+        const bool mask_ok =
+            kv_only || rs.attn_mask_dev.copy_h2d_async(
+                           im.attn_mask_host.data(),
+                           static_cast<size_t>(G) * static_cast<size_t>(im.G_q) *
+                               static_cast<size_t>(Sm_eff) * 4u,
+                           st);
         if (!rs.mtp_multi_stage.copy_h2d_async(
                 im.mtp_multi_host.data(),
                 static_cast<size_t>(G) * static_cast<size_t>(im.W) * 2u, st) ||
@@ -7830,11 +7885,7 @@ void DeviceQwen4Executor::Impl::mtp_cells_batch_impl(
                 static_cast<size_t>(G) * static_cast<size_t>(im.hd_q) *
                     static_cast<size_t>(im.hd_q) * 2u,
                 st) ||
-            !rs.attn_mask_dev.copy_h2d_async(
-                im.attn_mask_host.data(),
-                static_cast<size_t>(G) * static_cast<size_t>(im.G_q) *
-                    static_cast<size_t>(im.max_seq) * 4u,
-                st) ||
+            !mask_ok ||
             !rs.kv_idx_i32.copy_h2d_async(
                 im.kv_idx_host.data(),
                 static_cast<size_t>(G) * static_cast<size_t>(im.nkv_local) * 3u * 4u, st)) {
@@ -7849,8 +7900,8 @@ void DeviceQwen4Executor::Impl::mtp_cells_batch_impl(
             rs.prof[32] += stage_pre + (now_ms() - st_l0);
         }
         int fstack = 0;
-        if (!im.mtp_cell_body_batch(rs, r, G, slots.data(), kv_only, st, im.tp.workspace(r),
-                                    fstack)) {
+        if (!im.mtp_cell_body_batch(rs, r, G, slots.data(), kv_only, Sm_eff, st,
+                                    im.tp.workspace(r), fstack)) {
             rs.err = true;
             return;
         }

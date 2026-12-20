@@ -145,6 +145,8 @@ struct Scheduler::Impl {
     // deep); a dummy slot is reset once its next position would reach the cap.
     int dummy_cap_ = 1024;
     int prefill_chunk = 32;  // PROTO_PREFILL_CHUNK (1..32)
+    int pair_max_g_ = 8;     // Phase 10: max groups per verify wave (PROTO_PAIR_MAX_G, 4 or 8)
+    bool pair_g2_ = true;    // Phase 10: allow pair-2 graph for G_real<=2 (PROTO_PAIR_G2=0|1)
     bool trace = false;      // PROTO_SCHED_TRACE=1
     int prefill_cursor = 0;  // round-robin cursor over slots for prefill chunks
 
@@ -248,6 +250,11 @@ struct Scheduler::Impl {
         prefill_chunk = parse_int_env("PROTO_PREFILL_CHUNK", 32);
         if (prefill_chunk < 1) prefill_chunk = 1;
         if (prefill_chunk > 32) prefill_chunk = 32;
+        pair_max_g_ = parse_int_env("PROTO_PAIR_MAX_G", 8);
+        if (pair_max_g_ > 8) pair_max_g_ = 8;
+        if (pair_max_g_ < 4) pair_max_g_ = 4;
+        if (pair_max_g_ > nslots) pair_max_g_ = nslots;
+        pair_g2_ = (parse_int_env("PROTO_PAIR_G2", 1) != 0);
         {
             int cap_pos = parse_int_env("PROTO_DUMMY_CAP", 1024);
             if (cap_pos < 4) cap_pos = 1024;
@@ -1051,13 +1058,14 @@ struct Scheduler::Impl {
         std::sort(ready.begin(), ready.end(),
                   [](const Req* a, const Req* b) { return a->slot < b->slot; });
 
-        // Wave membership (up to 4 real slots per wave) for this iteration.
+        // Wave membership (up to pair_max_g_ real slots per wave) for this iteration.
         all_real_.clear();
         batch_wave_ends_.clear();
         size_t idx = 0;
         while (idx < ready.size()) {
             const int before = static_cast<int>(all_real_.size());
-            while (idx < ready.size() && static_cast<int>(all_real_.size()) - before < 4) {
+            while (idx < ready.size() &&
+                   static_cast<int>(all_real_.size()) - before < pair_max_g_) {
                 Req* r = ready[idx++];
                 if (r->finished || !r->spec_active) continue;
                 if (r->should_abort && r->should_abort()) {
@@ -1209,11 +1217,20 @@ struct Scheduler::Impl {
             wave_corr_.push_back(-1);
         }
 
-        // Pad to 4 groups with dummy slots (distinct from every active slot
-        // and from dummies used by earlier waves in this iteration).
+        // Phase 10: pick smallest supported pair-G bucket (2, 4, or 8) >= G_real
+        // so c=2 runs native pair-2 (zero dummy waste) and c=5..8 runs a single
+        // pair-8 wave (1x weight read instead of 2x pair-4).
+        int G_target = 4;
+        if (G_real <= 2 && pair_g2_) {
+            G_target = 2;
+        } else if (G_real <= 4) {
+            G_target = 4;
+        } else {
+            G_target = 8;
+        }
         std::vector<int>& dslots = wave_dslots_;
         dslots.clear();
-        for (int s = 0; s < nslots && static_cast<int>(dslots.size()) < 4 - G_real; ++s) {
+        for (int s = 0; s < nslots && static_cast<int>(dslots.size()) < G_target - G_real; ++s) {
             const size_t si = static_cast<size_t>(s);
             if (busy[si] || used_dummy[si]) continue;
             dslots.push_back(s);
