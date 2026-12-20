@@ -125,8 +125,7 @@ struct Scheduler::Impl {
         int spec_first_token = -1;        // u at spec_pos
         int spec_pos = 0;                 // position of spec_first_token
         int spec_draft = -1;              // last draft0 token (diagnostics)
-        int spec_draft2 = -1;             // last draft1 token (Phase 11A K=2)
-        int spec_draft3 = -1;             // last draft2 token (Phase 11B K=3)
+        int spec_drafts[8] = {-1, -1, -1, -1, -1, -1, -1, -1};  // K-step drafts (Phase 13)
         int spec_draft_row = -1;          // row in Phase-8c batched draft outputs
     };
 
@@ -150,10 +149,12 @@ struct Scheduler::Impl {
     bool batch_prefill_ = true;  // Phase 10B: batch multi-slot prefill (PROTO_BATCH_PREFILL=0|1)
     int pair_max_g_ = 8;     // Phase 10: max groups per verify wave (PROTO_PAIR_MAX_G, 4 or 8)
     bool pair_g2_ = true;    // Phase 10: allow pair-2 graph for G_real<=2 (PROTO_PAIR_G2=0|1)
-    int single_spec_k_ = 4;      // Phase 10C/11B: c=1 spec K (PROTO_SINGLE_SPEC_K, 1..4)
-    int multi_spec_k_ = 3;       // Phase 11A/11B: multi-slot spec K (PROTO_MULTI_SPEC_K, 1..3)
+    int single_spec_k_ = 4;      // Phase 10C/11B/13: c=1 spec K (PROTO_SINGLE_SPEC_K, 1..7)
+    int multi_spec_k_ = 4;       // Phase 11A/11B/13: multi-slot spec K (PROTO_MULTI_SPEC_K, 1..6)
     int multi_spec_k2_max_g_ = 4;  // Phase 11A: max G_total using K=2 (PROTO_MULTI_SPEC_K2_MAX_G)
-    int multi_spec_k3_max_g_ = 2;  // Phase 11B: max G_total using K=3 (PROTO_MULTI_SPEC_K3_MAX_G)
+    int multi_spec_k3_max_g_ = 4;  // Phase 11B/13: max G_total using K=3 (PROTO_MULTI_SPEC_K3_MAX_G)
+    int multi_spec_k4_max_g_ = 2;  // Phase 13: max G_total using K=4 (PROTO_MULTI_SPEC_K4_MAX_G)
+    int multi_spec_k5_max_g_ = 0;  // Phase 13: max G_total using K=5 (PROTO_MULTI_SPEC_K5_MAX_G)
     bool mtp_chain_ = true;        // Phase 12B: chained D2D MTP draft (PROTO_MTP_CHAIN=0|1)
     bool trace = false;      // PROTO_SCHED_TRACE=1
     int prefill_cursor = 0;  // round-robin cursor over slots for prefill chunks
@@ -188,8 +189,6 @@ struct Scheduler::Impl {
     std::vector<int> wave_cell_pos_;
     std::vector<int> wave_cell_tok_;
     std::vector<int> wave_drafts_;
-    std::vector<int> wave_drafts2_;
-    std::vector<int> wave_drafts3_;
     std::vector<float> wave_anchors_;  // [G_real*W]
     std::vector<float> draft_sample_;  // [G_real*H]
     std::vector<float> draft_multi_;   // [G_real*W]
@@ -270,14 +269,18 @@ struct Scheduler::Impl {
         pair_g2_ = (parse_int_env("PROTO_PAIR_G2", 1) != 0);
         single_spec_k_ = parse_int_env("PROTO_SINGLE_SPEC_K", 4);
         if (single_spec_k_ < 1) single_spec_k_ = 1;
-        if (single_spec_k_ > 4) single_spec_k_ = 4;
-        multi_spec_k_ = parse_int_env("PROTO_MULTI_SPEC_K", 3);
+        if (single_spec_k_ > 7) single_spec_k_ = 7;
+        multi_spec_k_ = parse_int_env("PROTO_MULTI_SPEC_K", 4);
         if (multi_spec_k_ < 1) multi_spec_k_ = 1;
-        if (multi_spec_k_ > 3) multi_spec_k_ = 3;
+        if (multi_spec_k_ > 6) multi_spec_k_ = 6;
         multi_spec_k2_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K2_MAX_G", 4);
         if (multi_spec_k2_max_g_ < 0) multi_spec_k2_max_g_ = 0;
-        multi_spec_k3_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K3_MAX_G", 2);
+        multi_spec_k3_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K3_MAX_G", 4);
         if (multi_spec_k3_max_g_ < 0) multi_spec_k3_max_g_ = 0;
+        multi_spec_k4_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K4_MAX_G", 2);
+        if (multi_spec_k4_max_g_ < 0) multi_spec_k4_max_g_ = 0;
+        multi_spec_k5_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K5_MAX_G", 0);
+        if (multi_spec_k5_max_g_ < 0) multi_spec_k5_max_g_ = 0;
         mtp_chain_ = (parse_int_env("PROTO_MTP_CHAIN", 1) != 0);
         {
             int cap_pos = parse_int_env("PROTO_DUMMY_CAP", 1024);
@@ -1209,7 +1212,11 @@ struct Scheduler::Impl {
         // ---- Phase A: cross-wave batched draft (G_total <= 8) -------------
         bool simple_all = true;
         int K_wave = 1;
-        if (multi_spec_k_ >= 3 && G_total <= multi_spec_k3_max_g_) {
+        if (multi_spec_k_ >= 5 && G_total <= multi_spec_k5_max_g_) {
+            K_wave = 5;
+        } else if (multi_spec_k_ >= 4 && G_total <= multi_spec_k4_max_g_) {
+            K_wave = 4;
+        } else if (multi_spec_k_ >= 3 && G_total <= multi_spec_k3_max_g_) {
             K_wave = 3;
         } else if (multi_spec_k_ >= 2 && G_total <= multi_spec_k2_max_g_) {
             K_wave = 2;
@@ -1241,11 +1248,12 @@ struct Scheduler::Impl {
                                       batch_cell_pos_.data(), K_wave, draft_argmax_, &draft_multi_);
             for (int i = 0; i < G_total; ++i) {
                 Req& r = *all_real_[static_cast<size_t>(i)];
-                r.spec_draft = draft_argmax_[static_cast<size_t>(i)];
-                if (K_wave >= 2)
-                    r.spec_draft2 = draft_argmax_[static_cast<size_t>(G_total + i)];
-                if (K_wave >= 3)
-                    r.spec_draft3 = draft_argmax_[static_cast<size_t>(2 * G_total + i)];
+                for (int k = 0; k < K_wave; ++k) {
+                    r.spec_drafts[k] =
+                        draft_argmax_[static_cast<size_t>(k) * static_cast<size_t>(G_total) +
+                                      static_cast<size_t>(i)];
+                }
+                r.spec_draft = r.spec_drafts[0];
             }
         } else if (simple_all) {
             draft_sample_.resize(static_cast<size_t>(G_total) * H);
@@ -1257,8 +1265,7 @@ struct Scheduler::Impl {
                     for (int i = 0; i < G_total; ++i) {
                         Req& r = *all_real_[static_cast<size_t>(i)];
                         batch_cell_pos_[static_cast<size_t>(i)] = r.spec_pos - 1 + k;
-                        batch_cell_tok_[static_cast<size_t>(i)] =
-                            (k == 1) ? r.spec_draft : r.spec_draft2;
+                        batch_cell_tok_[static_cast<size_t>(i)] = r.spec_drafts[k - 1];
                     }
                 }
                 const float* in_m =
@@ -1271,9 +1278,8 @@ struct Scheduler::Impl {
                 for (int i = 0; i < G_total; ++i) {
                     Req& r = *all_real_[static_cast<size_t>(i)];
                     const int tok = draft_argmax_[static_cast<size_t>(i)];
+                    r.spec_drafts[k] = tok;
                     if (k == 0) r.spec_draft = tok;
-                    else if (k == 1) r.spec_draft2 = tok;
-                    else r.spec_draft3 = tok;
                 }
             }
             if ((K_wave - 1) % 2 == 1) draft_multi_.swap(draft_multi2_);
@@ -1287,8 +1293,7 @@ struct Scheduler::Impl {
                     for (int i = 0; i < G_total; ++i) {
                         Req& r = *all_real_[static_cast<size_t>(i)];
                         batch_cell_pos_[static_cast<size_t>(i)] = r.spec_pos - 1 + k;
-                        batch_cell_tok_[static_cast<size_t>(i)] =
-                            (k == 1) ? r.spec_draft : r.spec_draft2;
+                        batch_cell_tok_[static_cast<size_t>(i)] = r.spec_drafts[k - 1];
                     }
                 }
                 const float* in_m =
@@ -1301,16 +1306,16 @@ struct Scheduler::Impl {
                 for (int i = 0; i < G_total; ++i) {
                     Req& r = *all_real_[static_cast<size_t>(i)];
                     if (k == 0) {
-                        r.spec_draft = sample_row(
+                        const int tok = sample_row(
                             r, draft_logits_.data() + static_cast<size_t>(i) * V, r.generated);
+                        r.spec_draft = tok;
+                        r.spec_drafts[0] = tok;
                     } else {
                         hist_buf_.assign(r.generated.begin(), r.generated.end());
-                        hist_buf_.push_back(r.spec_draft);
-                        if (k == 2) hist_buf_.push_back(r.spec_draft2);
+                        for (int j = 0; j < k; ++j) hist_buf_.push_back(r.spec_drafts[j]);
                         const int tok = sample_row(
                             r, draft_logits_.data() + static_cast<size_t>(i) * V, hist_buf_);
-                        if (k == 1) r.spec_draft2 = tok;
-                        else r.spec_draft3 = tok;
+                        r.spec_drafts[k] = tok;
                     }
                 }
             }
@@ -1388,14 +1393,10 @@ struct Scheduler::Impl {
             }
         }
         wave_drafts_.clear();
-        wave_drafts2_.clear();
-        wave_drafts3_.clear();
         wave_acc_.clear();
         wave_corr_.clear();
         for (int g = 0; g < G_real; ++g) {
             wave_drafts_.push_back(wr[static_cast<size_t>(g)]->spec_draft);
-            wave_drafts2_.push_back(wr[static_cast<size_t>(g)]->spec_draft2);
-            wave_drafts3_.push_back(wr[static_cast<size_t>(g)]->spec_draft3);
             wave_acc_.push_back(0);
             wave_corr_.push_back(-1);
         }
@@ -1426,13 +1427,8 @@ struct Scheduler::Impl {
             Req& r = *wr[static_cast<size_t>(g)];
             wave_slots_.push_back(r.slot);
             wave_tokens_.push_back(r.spec_first_token);
-            wave_tokens_.push_back(wave_drafts_[static_cast<size_t>(g)]);
-            if (steps >= 3) wave_tokens_.push_back(wave_drafts2_[static_cast<size_t>(g)]);
-            if (steps >= 4) wave_tokens_.push_back(wave_drafts3_[static_cast<size_t>(g)]);
-            wave_positions_.push_back(r.spec_pos);
-            wave_positions_.push_back(r.spec_pos + 1);
-            if (steps >= 3) wave_positions_.push_back(r.spec_pos + 2);
-            if (steps >= 4) wave_positions_.push_back(r.spec_pos + 3);
+            for (int k = 0; k < steps - 1; ++k) wave_tokens_.push_back(r.spec_drafts[k]);
+            for (int t = 0; t < steps; ++t) wave_positions_.push_back(r.spec_pos + t);
         }
         for (int s : dslots) {
             const size_t si = static_cast<size_t>(s);
@@ -1464,50 +1460,32 @@ struct Scheduler::Impl {
         }
         const double verify_ms = ms_since(tv0);
 
-        // Greedy accept + commit (K in {1, 2, 3}).
+        // Greedy accept + commit (generic K = steps - 1).
         wave_keep_.resize(static_cast<size_t>(G4));
         std::fill(wave_keep_.begin(), wave_keep_.end(), steps);  // dummies always keep=steps
         for (int g = 0; g < G_real; ++g) {
             Req& r = *wr[static_cast<size_t>(g)];
-            const int d0 = wave_drafts_[static_cast<size_t>(g)];
-            const int d1 = wave_drafts2_[static_cast<size_t>(g)];
-            const int d2 = wave_drafts3_[static_cast<size_t>(g)];
             int acc = 0;
             int correction = -1;
             if (use_argmax) {
                 const int base = steps * g;
-                const int t0 = wave_argmax_[static_cast<size_t>(base)];
-                if (t0 == d0) {
-                    acc = 1;
-                    if (steps >= 3 && wave_argmax_[static_cast<size_t>(base + 1)] == d1) {
-                        acc = 2;
-                        if (steps >= 4 && wave_argmax_[static_cast<size_t>(base + 2)] == d2) {
-                            acc = 3;
-                        }
-                    }
+                while (acc < steps - 1 &&
+                       wave_argmax_[static_cast<size_t>(base + acc)] == r.spec_drafts[acc]) {
+                    ++acc;
                 }
                 correction = wave_argmax_[static_cast<size_t>(base + acc)];
             } else {
                 const float* row0 =
                     wave_logits_.data() + static_cast<size_t>(steps * g) * V;
-                const int t0 = sample_row(r, row0, r.generated);
-                correction = t0;
-                if (t0 == d0) {
-                    acc = 1;
-                    hist_buf_.assign(r.generated.begin(), r.generated.end());
-                    hist_buf_.push_back(d0);
-                    const int t1 = sample_row(r, row0 + V, hist_buf_);
-                    correction = t1;
-                    if (steps >= 3 && t1 == d1) {
-                        acc = 2;
-                        hist_buf_.push_back(d1);
-                        const int t2 = sample_row(r, row0 + 2 * V, hist_buf_);
-                        correction = t2;
-                        if (steps >= 4 && t2 == d2) {
-                            acc = 3;
-                            hist_buf_.push_back(d2);
-                            correction = sample_row(r, row0 + 3 * V, hist_buf_);
-                        }
+                hist_buf_.assign(r.generated.begin(), r.generated.end());
+                for (int k = 0; k < steps; ++k) {
+                    const int tok = sample_row(r, row0 + static_cast<size_t>(k) * V, hist_buf_);
+                    correction = tok;
+                    if (k < steps - 1 && tok == r.spec_drafts[k]) {
+                        acc = k + 1;
+                        hist_buf_.push_back(tok);
+                    } else {
+                        break;
                     }
                 }
             }
@@ -1515,9 +1493,7 @@ struct Scheduler::Impl {
             wave_corr_[static_cast<size_t>(g)] = correction;
             wave_keep_[static_cast<size_t>(g)] = acc + 1;
             bool stop = false;
-            if (acc >= 1) stop = spec_commit_token(r, d0);
-            if (!stop && acc >= 2) stop = spec_commit_token(r, d1);
-            if (!stop && acc >= 3) stop = spec_commit_token(r, d2);
+            for (int k = 0; k < acc && !stop; ++k) stop = spec_commit_token(r, r.spec_drafts[k]);
             if (!stop) stop = spec_commit_token(r, correction);
             (void)stop;
         }
@@ -1547,10 +1523,7 @@ struct Scheduler::Impl {
                     throw std::runtime_error("scheduler: bad spec_draft_row");
                 }
                 paste_slots_.push_back(r.slot);
-                paste_toks_.push_back(
-                    K_wave == 3 ? wave_drafts3_[static_cast<size_t>(g)]
-                                : (K_wave == 2 ? wave_drafts2_[static_cast<size_t>(g)]
-                                               : wave_drafts_[static_cast<size_t>(g)]));
+                paste_toks_.push_back(r.spec_drafts[K_wave - 1]);
                 paste_cells_.push_back(old_pos + K_wave - 1);
                 const float* mp = draft_multi_.data() + static_cast<size_t>(drow) * W;
                 paste_mprev_.insert(paste_mprev_.end(), mp, mp + W);
@@ -1583,9 +1556,9 @@ struct Scheduler::Impl {
         while (K > 1 && old_pos + K >= max_seq_) --K;
         const int T = K + 1;
 
-        // Phase 9/10C/11B/12B: K-step chained MTP draft (K in {1..4}) via device argmax.
+        // Phase 9/10C/11B/12B/13: K-step chained MTP draft (K in {1..7}) via device argmax.
         const auto td0 = std::chrono::steady_clock::now();
-        int drafts[4] = {0, 0, 0, 0};
+        int drafts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         if (mtp_chain_) {
             int cell_pos0 = old_pos - 1;
             ex.mtp_draft_chain_argmax(slot0_vec, r.spec_anchor.data(), &r.spec_first_token,

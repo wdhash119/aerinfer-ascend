@@ -112,7 +112,7 @@ inline float silu_f(float x) { return x / (1.0f + std::exp(-x)); }
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 // Maximum speculative verify batch recorded per-token state checkpoints.
-constexpr int kMaxCkpt = 4;
+constexpr int kMaxCkpt = 7;
 // Phase 5B: batched multi-token body rows (T=2 graph bucket).
 constexpr int kBatchT = 2;
 // Phase 6/7: maximum batch rows (slots <= 8; Phase 7 generic row batches up
@@ -2413,7 +2413,7 @@ bool DeviceQwen4Executor::Impl::gdn_forward_T(RankState& rs, int r, int gidx, vo
                 off16(rs.gdn_conv_out.ptr(), static_cast<int64_t>(t) * Cc), 1, Cc, 4,
                 rs.slots))
             return fail(rs, "causal_conv1d_v310 T");
-        if (t < Tb - 1 && Tb >= 2 && Tb <= 5) {
+        if (t < Tb - 1 && Tb >= 2 && Tb <= 8) {
             // preserve post-token-t conv state for keep=(t+1) rollback
             if (!op_muls(st, ws, rs.gconv_state[static_cast<size_t>(gidx)].ptr(), 1.0f,
                          off16(rs.alt_gconv[static_cast<size_t>(gidx)].ptr(),
@@ -2495,7 +2495,7 @@ bool DeviceQwen4Executor::Impl::gdn_forward_T(RankState& rs, int r, int gidx, vo
                 nullptr, off16(rs.gdn_o_out.ptr(), static_cast<int64_t>(t) * vd_l), 1, nk_l,
                 nv_l, dh, rs.slots, 1, 1.0f / std::sqrt(static_cast<float>(dh))))
             return fail(rs, "recurrent_gdn_v310 T");
-        if (t < Tb - 1 && Tb >= 2 && Tb <= 5) {
+        if (t < Tb - 1 && Tb >= 2 && Tb <= 8) {
             // preserve post-token-t delta-rule state for keep=(t+1) rollback
             const int64_t gdn_elems = static_cast<int64_t>(nv_l) * dh * dh;
             if (!op_muls(st, ws, rs.gdn_state[static_cast<size_t>(gidx)].ptr(), 1.0f,
@@ -3458,7 +3458,7 @@ bool DeviceQwen4Executor::Impl::ple_device_inject_T(RankState& rs, aclrtStream s
                     off16(rs.stack_buf[other].ptr(), static_cast<int64_t>(t) * W), {S, H},
                     ACL_FLOAT16))
             return fail(rs, "ple stack add T");
-        if (t < Tb - 1 && Tb >= 2 && Tb <= 5 && rs.alt_ple_hist.bytes() > 0) {
+        if (t < Tb - 1 && Tb >= 2 && Tb <= 8 && rs.alt_ple_hist.bytes() > 0) {
             if (!op_muls(st, ws, rs.ple_d_hist.ptr(), 1.0f,
                          off32(rs.alt_ple_hist.ptr(),
                                static_cast<int64_t>(t) * static_cast<int64_t>(ple_hist_len) * W),
@@ -4693,7 +4693,7 @@ bool DeviceQwen4Executor::Impl::w4a8_full_body_T(RankState& rs, int r, int Tb, i
     prof_mark(rs, st, 10, prev);
     if (!matmul_run(rs, st, ws, rs.head, rs.final_h.ptr(), rs.logits_local.ptr(), Tb))
         return false;
-    if (topk_in_graph && Tb >= 2 && Tb <= 5 && !argmax_dev_disabled.load()) {
+    if (topk_in_graph && Tb >= 2 && Tb <= 8 && !argmax_dev_disabled.load()) {
         if (!op_topk_last(st, ws, rs.logits_local.ptr(), rs.logits_topk_val.ptr(),
                           rs.logits_topk_idx.ptr(), Tb, rs.vocab_l, 2, ACL_FLOAT16)) {
             argmax_dev_disabled.store(true);
@@ -5837,7 +5837,10 @@ bool DeviceQwen4Executor::Impl::ensure_pair_graph(int G, int steps, int Sm_graph
     });
     check_errors("pair graph end_capture");
     LOG_INFO(std::string("qwen4_device: ") +
-             (steps == 4 ? "quad-" : (steps == 3 ? "triple-" : "pair-")) +
+             (steps == 2 ? std::string("pair-")
+                         : (steps == 3 ? std::string("triple-")
+                                       : (steps == 4 ? std::string("quad-")
+                                                     : ("steps" + std::to_string(steps) + "-")))) +
              std::to_string(G) + " (G=" + std::to_string(G) +
              ", steps=" + std::to_string(steps) + ", Sm=" + std::to_string(Sm_graph) +
              ") ACLGraph captured per rank in " +
@@ -5876,7 +5879,7 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
         (pair_kv_window > 0 && pair_kv_window < max_seq) ? pair_kv_window : max_seq;
     const bool valid_pair_g = (G == 2 || G == 4 || G == 8);
     const bool use_pair_graph = allow_pair_graph && alt_mode && pair_graph && graph_active &&
-                                valid_pair_g && (steps >= 2 && steps <= 4) &&
+                                valid_pair_g && (steps >= 2 && steps <= 7) &&
                                 (G * (steps - 1) <= kAltMaxSnaps) && max_pos < Sm_graph;
     int Sm_eff = max_seq;
     if (use_pair_graph) {
@@ -6703,7 +6706,7 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
             }
             bool topk_enqueued = false;
             if (dev_argmax && !argmax_dev_disabled.load()) {
-                if (topk_in_graph && Tb >= 2 && Tb <= 5) {
+                if (topk_in_graph && Tb >= 2 && Tb <= 8) {
                     topk_enqueued = true;
                 } else if (op_topk_last(st, tp.workspace(r), rs.logits_local.ptr(),
                                         rs.logits_topk_val.ptr(), rs.logits_topk_idx.ptr(), Tb,
@@ -7337,7 +7340,7 @@ std::vector<float> DeviceQwen4Executor::forward_ex(const std::vector<int>& token
     // Phase 5B/10C/11B: T=2..5 requests (MTP K=1..4 verify) run through the
     // batched body (ACLGraph bucket when graph_active; eager batched body otherwise).
     const bool use_batch =
-        (T >= 2 && T <= 5) && im.t2_batch && im.moe_w4a8 && !im.debug_stats;
+        (T >= 2 && T <= 8) && im.t2_batch && im.moe_w4a8 && !im.debug_stats;
     if (use_batch) {
         std::vector<float> bout;
         std::vector<float> bmulti;
@@ -7562,7 +7565,7 @@ void DeviceQwen4Executor::verify_pairs_step(const std::vector<int>& slots,
     if (!im.moe_w4a8) throw std::runtime_error("verify_pairs_step: requires moe_w4a8");
     const int steps =
         (static_cast<int>(tokens.size()) % G == 0) ? (static_cast<int>(tokens.size()) / G) : 0;
-    if (steps < 2 || steps > 4 || G * (steps - 1) > kAltMaxSnaps)
+    if (steps < 2 || steps > 7 || G * (steps - 1) > kAltMaxSnaps)
         throw std::runtime_error("verify_pairs_step: invalid steps for group count");
     const int R = steps * G;
     if (static_cast<int>(tokens.size()) != R || static_cast<int>(positions.size()) != R)
@@ -7685,7 +7688,7 @@ void DeviceQwen4Executor::verify_pairs_step_argmax(
     if (!im.moe_w4a8) throw std::runtime_error("verify_pairs_step_argmax: requires moe_w4a8");
     const int steps =
         (static_cast<int>(tokens.size()) % G == 0) ? (static_cast<int>(tokens.size()) / G) : 0;
-    if (steps < 2 || steps > 4 || G * (steps - 1) > kAltMaxSnaps)
+    if (steps < 2 || steps > 7 || G * (steps - 1) > kAltMaxSnaps)
         throw std::runtime_error("verify_pairs_step_argmax: invalid steps for group count");
     const int R = steps * G;
     if (static_cast<int>(tokens.size()) != R || static_cast<int>(positions.size()) != R)
@@ -8911,8 +8914,8 @@ void DeviceQwen4Executor::verify_t2_slot0_argmax(const std::vector<int>& token_i
     Impl& im = *impl_;
     if (!im.ok_flag) throw std::runtime_error("DeviceQwen4Executor: not initialized");
     const int T = static_cast<int>(token_ids.size());
-    if (T < 2 || T > 5) {
-        throw std::runtime_error("verify_t2_slot0_argmax: requires T in [2, 5]");
+    if (T < 2 || T > 8) {
+        throw std::runtime_error("verify_t2_slot0_argmax: requires T in [2, 8]");
     }
     const bool use_batch = im.t2_batch && im.moe_w4a8 && !im.debug_stats;
     if (!use_batch) {
