@@ -402,7 +402,7 @@ struct RankState {
     DevMem gconv_idx_slot_i32;  // staged int32 [kMaxBatch] slot per row (conv cache idx)
     DevMem gdn_sidx_slot_i32;   // staged int32 [kMaxBatch] slot per row (GDN state idx)
     DevMem gdn_seq_ones_i32;    // constant int32 [kMaxBatch] {1,...} actual seq lens
-    DevMem gdn_seq_chunk_i32;   // constant int32 [9, kMaxBatch] row k={k,...} (row 0=zeros)
+    DevMem gdn_seq_chunk_i32;   // constant int32 [kMaxBatch+1, kMaxBatch] row k={k,...} (row 0=zeros)
     DevMem gdn_sidx_chunk_i32;  // staged int32 [2, kMaxBatch] slot idx for cs_max & rem chunks
     DevMem zero_pad;            // zero-filled scratch (>= largest per-slot state slice)
 
@@ -1438,8 +1438,8 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
             !rs.gdn_sidx_slot_i32.alloc(static_cast<size_t>(kMaxBatch) * 4u) ||
             !rs.gdn_sidx_slot_i32.copy_h2d(ones, static_cast<size_t>(kMaxBatch) * 4u))
             throw std::runtime_error("multi-slot index alloc failed");
-        std::vector<int32_t> seq_chunk(static_cast<size_t>(9 * kMaxBatch), 0);
-        for (int k = 0; k <= 8; ++k) {
+        std::vector<int32_t> seq_chunk(static_cast<size_t>((kMaxBatch + 1) * kMaxBatch), 0);
+        for (int k = 0; k <= kMaxBatch; ++k) {
             for (int i = 0; i < kMaxBatch; ++i)
                 seq_chunk[static_cast<size_t>(k * kMaxBatch + i)] = k;
         }
@@ -4430,9 +4430,14 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
                 return !(e && e[0] == '0');
             }();
             if (kMoeGroupedSwigluPack) {
-                // Fused SwiGLU + pack in 128-row chunks (kernel row limit is 128).
-                for (int r0 = 0; r0 < R_tot; r0 += 128) {
-                    const int rc = std::min(128, R_tot - r0);
+                // Fused SwiGLU + pack (tiling MAX_ROUTES raised to 5120; override with PROTO_MOE_SWIGLU_CHUNK=128 on older .so).
+                static const int kMoeSwigluChunk = []() {
+                    const char* e = std::getenv("PROTO_MOE_SWIGLU_CHUNK");
+                    if (e && *e) return std::max(1, std::atoi(e));
+                    return 5120;
+                }();
+                for (int r0 = 0; r0 < R_tot; r0 += kMoeSwigluChunk) {
+                    const int rc = std::min(kMoeSwigluChunk, R_tot - r0);
                     const int64_t gu_off = static_cast<int64_t>(r0) * Ngu;
                     const size_t dlo_off = static_cast<size_t>(r0) * static_cast<size_t>(Wml / 2);
                     const int64_t dsc_off = static_cast<int64_t>(r0) * (Wml / 128) * 8;
@@ -5844,9 +5849,9 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
         const char* e = std::getenv("PROTO_GDN_PREFILL_CHUNK");
         if (e && *e) {
             int v = std::atoi(e);
-            return std::max(1, std::min(8, v));
+            return std::max(1, std::min(kMaxBatch, v));
         }
-        return 8;
+        return kMaxBatch;
     }();
     if (steps == 1) {
         // Slot-major rows == group order; step-major index t=0 also == slot_g.
@@ -5874,15 +5879,16 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                 return fail(rs, "recurrent_gdn_v310 rows G1 chunk");
         }
     } else if (!alt_mode && kGdnPrefillChunkRows > 1 && G > 1) {
+        const int gdn_gm_chunk = std::min(8, kGdnPrefillChunkRows);
         // Phase 15B: chunked multi-token GDN recurrent for multi-slot prefill.
-        // Processes up to kGdnPrefillChunkRows (8) tokens per group in 1 launch,
+        // Processes up to gdn_gm_chunk (8) tokens per group in 1 launch,
         // keeping GDN state on-chip across the chunk (~8x less state HBM traffic).
         // When steps <= chunk, [G, steps, D] is already contiguous (0 copies).
         // Otherwise, 1 pre-loop 4D transpose packs all n_full full chunks at once
         // ([G, n_full, cs, D] -> [n_full, G, cs, D]), avoiding per-chunk copies.
         const int64_t G64 = G, S64 = steps;
-        if (steps <= kGdnPrefillChunkRows) {
-            void* sidx_ptr = (steps == kGdnPrefillChunkRows)
+        if (steps <= gdn_gm_chunk) {
+            void* sidx_ptr = (steps == gdn_gm_chunk)
                                  ? rs.gdn_sidx_chunk_i32.ptr()
                                  : off32(rs.gdn_sidx_chunk_i32.ptr(), kMaxBatch);
             if (!op_recurrent_gdn_v310(
@@ -5893,7 +5899,7 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                     rs.slots, G, inv_sqrt_dh))
                 return fail(rs, "recurrent_gdn_v310 rows GM single chunk");
         } else {
-            const int cs_full = kGdnPrefillChunkRows;
+            const int cs_full = gdn_gm_chunk;
             const int n_full = steps / cs_full;
             const int rem = steps % cs_full;
             const int64_t nf64 = n_full, cf64 = cs_full;
