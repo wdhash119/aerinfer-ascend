@@ -124,10 +124,12 @@ void test_sampling() {
     // Token 1 appeared before -> penalized 5.0 - 2.0 = 3.0 < 4.8 (token 2)
     int pick = s.sample(logits, {1}, p);
     assert(pick == 2);
+    (void)pick;
 
     std::string matched;
     size_t pos = find_stop_string("hello END world", {"STOP", "END"}, &matched);
     assert(pos == 6 && matched == "END");
+    (void)pos;
     assert(stop_string_holdback("hello EN", {"END"}) == 2);
     std::cout << "[PASS] sampling\n";
 }
@@ -195,9 +197,19 @@ void test_kv_codecs() {
               << " sk4_cos=" << c_s4 << " sk2_cos=" << c_s2 << "\n";
 }
 
+void test_json_whitespace() {
+    auto j = proto::Json::parse(R"({"msg": "Say hello briefly.\tLine 2", "sp": "   "})");
+    if (j.get_string("msg") != "Say hello briefly.\tLine 2" || j.get_string("sp") != "   ") {
+        std::cerr << "[FAIL] json_whitespace: got '" << j.get_string("msg") << "'\n";
+        std::exit(1);
+    }
+    std::cout << "[PASS] json_whitespace\n";
+}
+
 }  // namespace
 
 int main() {
+    test_json_whitespace();
     test_output_parser();
     test_chat_template();
     test_sampling();

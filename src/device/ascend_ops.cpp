@@ -594,6 +594,30 @@ bool op_matmul_fp16_nd(aclrtStream stream, DevWorkspace& ws,
     return check_op("Matmul", aclnnMatmul(wp, wsz, ex, stream));
 }
 
+bool op_dynamic_quant(aclrtStream stream, DevWorkspace& ws,
+                      void* x_fp16, void* y_i8, void* scale_f32,
+                      int64_t rows, int64_t dim) {
+#ifdef PROTO_HAS_CANN93
+    auto tX = make_nd({rows, dim}, ACL_FLOAT16, x_fp16);
+    auto tY = make_nd({rows, dim}, ACL_INT8, y_i8);
+    auto tS = make_nd({rows}, ACL_FLOAT, scale_f32);
+    if (!tX || !tY || !tS) return false;
+    uint64_t wsz = 0;
+    aclOpExecutor* ex = nullptr;
+    if (!check_op("DynamicQuantGetWs",
+                  aclnnDynamicQuantGetWorkspaceSize(tX.p, nullptr, tY.p, tS.p, &wsz, &ex))) {
+        return false;
+    }
+    void* wp = ws.ensure(wsz);
+    if (wsz > 0 && !wp) return false;
+    return check_op("DynamicQuant", aclnnDynamicQuant(wp, wsz, ex, stream));
+#else
+    (void)stream; (void)ws; (void)x_fp16; (void)y_i8; (void)scale_f32; (void)rows; (void)dim;
+    LOG_ERROR("ascend_ops: op_dynamic_quant requires CANN 9.3");
+    return false;
+#endif
+}
+
 bool op_matmul_w8a8_nz(aclrtStream stream, DevWorkspace& ws,
                        void* x_fp16, void* w_int8_nz_nk, void* w_scale_f32_n,
                        void* qx_int8_mk, void* xs_f32_m, void* out_fp16_mn,
@@ -1019,6 +1043,64 @@ bool op_scatter_nd_update_fp16(aclrtStream stream, DevWorkspace& ws,
     void* wp = ws.ensure(wsz);
     if (wsz > 0 && !wp) return false;
     return check_op("ScatterNdUpdate", aclnnScatterNdUpdate(wp, wsz, ex, stream));
+}
+
+bool op_scatter_nd_update_i8(aclrtStream stream, DevWorkspace& ws,
+                             void* var_ref_i8, const std::vector<int64_t>& var_dims,
+                             void* indices_i32, const std::vector<int64_t>& indices_dims,
+                             void* updates_i8, const std::vector<int64_t>& updates_dims) {
+    if (!var_ref_i8 || !indices_i32 || !updates_i8) {
+        LOG_ERROR("ascend_ops: ScatterNdUpdateI8 invalid null tensor pointer");
+        return false;
+    }
+    if (var_dims.empty() || indices_dims.empty()) {
+        LOG_ERROR("ascend_ops: ScatterNdUpdateI8 empty dims");
+        return false;
+    }
+    const size_t var_rank = var_dims.size();
+    const size_t idx_rank = indices_dims.size();
+    if (indices_dims.back() < 0 || static_cast<size_t>(indices_dims.back()) > var_rank) {
+        LOG_ERROR("ascend_ops: ScatterNdUpdateI8 bad indices last dim");
+        return false;
+    }
+    const size_t coord_rank = static_cast<size_t>(indices_dims.back());
+    const size_t expect_upd_rank = idx_rank - 1 + (var_rank - coord_rank);
+    bool dims_ok = updates_dims.size() == expect_upd_rank;
+    for (size_t i = 0; dims_ok && i + 1 < idx_rank; ++i) {
+        dims_ok = updates_dims[i] == indices_dims[i];
+    }
+    for (size_t i = 0; dims_ok && i + coord_rank < var_rank; ++i) {
+        dims_ok = updates_dims[idx_rank - 1 + i] == var_dims[i + coord_rank];
+    }
+    for (size_t i = 0; dims_ok && i < var_dims.size(); ++i) dims_ok = var_dims[i] > 0;
+    for (size_t i = 0; dims_ok && i < updates_dims.size(); ++i) dims_ok = updates_dims[i] >= 0;
+    if (!dims_ok) {
+        LOG_ERROR("ascend_ops: ScatterNdUpdateI8 updates_dims inconsistent with indices/var");
+        return false;
+    }
+    if (var_dims.back() % 2 != 0 || updates_dims.back() % 2 != 0) {
+        LOG_ERROR("ascend_ops: ScatterNdUpdateI8 requires even trailing dim for FP16 byte-view");
+        return false;
+    }
+    // Ascend 310P CANN 9.3 aclnnScatterNdUpdate supports [DT_FLOAT, DT_FLOAT16, DT_BOOL].
+    // Pack pairs of INT8 bytes as ACL_FLOAT16 (pure scatter copy; avoid ACL_BOOL nonzero clamping).
+    std::vector<int64_t> v16 = var_dims;
+    std::vector<int64_t> u16 = updates_dims;
+    v16.back() /= 2;
+    u16.back() /= 2;
+    auto tVar = make_nd(v16, ACL_FLOAT16, var_ref_i8);
+    auto tIdx = make_nd(indices_dims, ACL_INT32, indices_i32);
+    auto tUpd = make_nd(u16, ACL_FLOAT16, updates_i8);
+    if (!tVar || !tIdx || !tUpd) return false;
+    uint64_t wsz = 0;
+    aclOpExecutor* ex = nullptr;
+    if (!check_op("ScatterNdUpdateI8GetWs",
+                  aclnnScatterNdUpdateGetWorkspaceSize(tVar.p, tIdx.p, tUpd.p, &wsz, &ex))) {
+        return false;
+    }
+    void* wp = ws.ensure(wsz);
+    if (wsz > 0 && !wp) return false;
+    return check_op("ScatterNdUpdateI8", aclnnScatterNdUpdate(wp, wsz, ex, stream));
 }
 
 bool op_scatter_nd_update_fp32(aclrtStream stream, DevWorkspace& ws,

@@ -167,6 +167,10 @@ struct Parser {
         if (i >= s.size()) throw std::runtime_error("json: unexpected end");
         return s[i];
     }
+    char get_raw() {
+        if (i >= s.size()) throw std::runtime_error("json: unexpected end");
+        return s[i++];
+    }
     char get() {
         char c = peek();
         ++i;
@@ -227,10 +231,10 @@ struct Parser {
         expect('"');
         std::string out;
         while (true) {
-            char c = get();
+            char c = get_raw();
             if (c == '"') break;
             if (c == '\\') {
-                char e = get();
+                char e = get_raw();
                 switch (e) {
                     case '"': out += '"'; break;
                     case '\\': out += '\\'; break;

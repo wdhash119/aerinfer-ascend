@@ -234,6 +234,12 @@ bool op_matmul_w8a8_nz(aclrtStream stream, DevWorkspace& ws,
                        void* qx_int8_mk, void* xs_f32_m, void* out_fp16_mn,
                        int64_t M, int64_t K, int64_t N);
 
+// Per-row symmetric dynamic INT8 quantization via aclnnDynamicQuant:
+//   x_fp16 [rows, dim] FP16 -> y_i8 [rows, dim] INT8 + scale_f32 [rows] FP32.
+bool op_dynamic_quant(aclrtStream stream, DevWorkspace& ws,
+                      void* x_fp16, void* y_i8, void* scale_f32,
+                      int64_t rows, int64_t dim);
+
 bool op_rmsnorm(aclrtStream stream, DevWorkspace& ws,
                 void* x, void* gamma, void* out, void* rstd_scratch,
                 int64_t rows, int64_t dim, double eps, aclDataType dtype);
@@ -338,6 +344,12 @@ bool op_scatter_nd_update_fp32(aclrtStream stream, DevWorkspace& ws,
                                void* var_ref_fp32, const std::vector<int64_t>& var_dims,
                                void* indices_i32, const std::vector<int64_t>& indices_dims,
                                void* updates_fp32, const std::vector<int64_t>& updates_dims);
+
+// Same aclnnScatterNdUpdate path for INT8 ND tensors (INT8 KV cache writes).
+bool op_scatter_nd_update_i8(aclrtStream stream, DevWorkspace& ws,
+                             void* var_ref_i8, const std::vector<int64_t>& var_dims,
+                             void* indices_i32, const std::vector<int64_t>& indices_dims,
+                             void* updates_i8, const std::vector<int64_t>& updates_dims);
 
 // Row gather via aclnnIndexSelect (dim=0) on a 2D ND tensor:
 //   out[r, :] = x[idx[r], :], r in [0, n)
