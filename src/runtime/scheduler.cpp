@@ -111,6 +111,7 @@ struct Scheduler::Impl {
         bool aborted = false;
         bool finished = false;
         std::string finish_reason;
+        std::string stop_sequence;
         std::promise<GenerateResult> promise;
 
         // --- Phase 7 MTP K=1 speculative decode state (greedy only) ---------
@@ -426,6 +427,7 @@ struct Scheduler::Impl {
         res.finish_reason =
             r.finish_reason.empty() ? (r.aborted ? std::string("abort") : std::string("stop"))
                                     : r.finish_reason;
+        res.stop_sequence = r.stop_sequence;
         return res;
     }
 
@@ -671,7 +673,7 @@ struct Scheduler::Impl {
     // repeat_penalty == 1.0f the logits are left untouched first. Any other
     // greedy request (repeat_penalty != 1) needs full logits + Sampler.
     static bool simple_greedy(const Req& r) {
-        return r.params.temperature <= 0.0f && r.params.repeat_penalty == 1.0f;
+        return r.params.is_pure_greedy();
     }
 
     // Applies one generated token with the engine's stop/length semantics.
@@ -679,16 +681,30 @@ struct Scheduler::Impl {
     bool handle_token(Req& r, int tok_id) {
         r.generated.push_back(tok_id);
         bool stop = false;
-        for (int st : r.params.stop_tokens) {
-            if (tok_id == st) {
-                stop = true;
-                break;
+        if (!r.params.ignore_eos) {
+            for (int st : r.params.stop_tokens) {
+                if (tok_id == st) {
+                    stop = true;
+                    break;
+                }
             }
         }
         const std::string token_text = tok.decode_token(tok_id);
         if (!stop) {
             r.text_acc += token_text;
-            if (r.on_token) r.on_token(token_text);
+            if (!r.params.stop_strings.empty()) {
+                std::string matched;
+                size_t spos = find_stop_string(r.text_acc, r.params.stop_strings, &matched);
+                if (spos != std::string::npos) {
+                    r.text_acc.resize(spos);
+                    r.stop_sequence = std::move(matched);
+                    stop = true;
+                } else if (r.on_token) {
+                    r.on_token(token_text);
+                }
+            } else if (r.on_token) {
+                r.on_token(token_text);
+            }
         }
         if (stop) {
             r.finish_reason = "stop";

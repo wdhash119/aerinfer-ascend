@@ -112,3 +112,7 @@ target_link_libraries(proto-check-tensor PRIVATE pthread)
 # Ascend CANN 9.3 pure-device ops / HCCL / ACLGraph unit test
 add_executable(proto-ops-test tools/ascend_ops_test.cpp)
 target_link_libraries(proto-ops-test PRIVATE proto_core)
+
+# Engine feature unit tests (output parser, chat template, sampling, KV codecs)
+add_executable(proto-feat-test tools/engine_feat_test.cpp)
+target_link_libraries(proto-feat-test PRIVATE proto_core)

@@ -43,6 +43,12 @@ struct EngineOptions {
     // read-only weights. Device: number of scheduler slots (<= 8). 1 is a valid
     // single-slot configuration.
     int slots = 0;
+    // KV cache quantization dtype ("fp16" | "int8" | "rk8v4" | "sk4v4" | "sk4v2" | "sk2v2").
+    // Empty = PROTO_KV_DTYPE env or "fp16".
+    std::string kv_dtype;
+    // Device tuning overrides (-1 = use env/default).
+    int tp = -1;
+    int aclgraph = -1;
 };
 
 // Drives the MTP draft block and the main-model speculative verification round,
@@ -183,6 +189,7 @@ using DeviceSpecRunner = SpecRunnerT<models::DeviceQwen4Executor>;
 struct GenerateRequest {
     std::vector<ChatMessage> messages;
     std::string system_prompt;
+    ChatOptions chat_opts;
     SamplingParams sampling;
     std::function<void(const std::string& token_text)> on_token;  // streaming callback
     std::function<bool()> should_abort;
@@ -195,6 +202,7 @@ struct GenerateResult {
     int completion_tokens = 0;
     bool aborted = false;
     std::string finish_reason = "stop";  // "stop" | "length" | "abort"
+    std::string stop_sequence;           // non-empty when stopped by stop_strings
 };
 
 class Engine {
@@ -210,6 +218,10 @@ public:
 
     const models::Qwen4Config& config() const { return weights_.config(); }
     const BpeTokenizer& tokenizer() const { return tokenizer_; }
+    const EngineOptions& options() const { return opts_; }
+    int active_slots() const;
+    int active_world_size() const;
+    std::string active_kv_dtype() const;
 
 private:
     EngineOptions opts_;

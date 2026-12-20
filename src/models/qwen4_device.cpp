@@ -22,6 +22,7 @@
 
 #include "proto/artifact/quants.h"
 #include "proto/device/ascend_ops.h"
+#include "proto/runtime/kv_cache.h"
 #include "qwen4_common.h"
 
 #include <algorithm>
@@ -1858,6 +1859,34 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
                              static_cast<size_t>(max_seq) * static_cast<size_t>(hd_q);
         A16(rs.kv_k[static_cast<size_t>(q)], elems);
         A16(rs.kv_v[static_cast<size_t>(q)], elems);
+    }
+    if (r == 0) {
+        const proto::runtime::KvDtype req_dt = opts.kv_dtype.empty()
+                                                   ? proto::runtime::KvDtype::FP16
+                                                   : proto::runtime::parse_kv_dtype(opts.kv_dtype);
+        const int kv_layers = n_qsa + (rs.mtp ? 1 : 0);
+        const size_t total_tok_heads = static_cast<size_t>(kv_layers) *
+                                       static_cast<size_t>(nkv_l) *
+                                       static_cast<size_t>(slots) *
+                                       static_cast<size_t>(max_seq);
+        const double fp16_gib = static_cast<double>(total_tok_heads) *
+                                static_cast<double>(proto::runtime::kv_bytes_per_token_kv_head(
+                                    proto::runtime::KvDtype::FP16, hd_q)) /
+                                (1024.0 * 1024.0 * 1024.0);
+        if (req_dt != proto::runtime::KvDtype::FP16) {
+            const double est_gib = static_cast<double>(total_tok_heads) *
+                                   static_cast<double>(proto::runtime::kv_bytes_per_token_kv_head(
+                                       req_dt, hd_q)) /
+                                   (1024.0 * 1024.0 * 1024.0);
+            std::fprintf(stderr,
+                         "[qwen4_device] kv_dtype=%s requested (est %.2f GiB/rank vs %.2f GiB/rank FP16); "
+                         "310P3 ACLGraph device attention currently keeps FP16 KV storage\n",
+                         proto::runtime::kv_dtype_name(req_dt), est_gib, fp16_gib);
+        } else {
+            std::fprintf(stderr,
+                         "[qwen4_device] kv_dtype=fp16 (%.2f GiB/rank across %d KV layers, slots=%d, max_seq=%d)\n",
+                         fp16_gib, kv_layers, slots, max_seq);
+        }
     }
     rs.gconv_state.resize(static_cast<size_t>(n_gdn));
     rs.gdn_state.resize(static_cast<size_t>(n_gdn));
@@ -7767,6 +7796,9 @@ DeviceQwen4Options DeviceQwen4Options::from_env() {
     if (const char* e = std::getenv("PROTO_SLOTS")) {
         const int v = std::atoi(e);
         if (v > 0) o.slots = v;
+    }
+    if (const char* e = std::getenv("PROTO_KV_DTYPE")) {
+        if (*e) o.kv_dtype = e;
     }
     return o;
 }

@@ -160,6 +160,13 @@ Engine::Engine(const EngineOptions& opts)
             }
         }
         models::DeviceQwen4Options dopts = models::DeviceQwen4Options::from_env();
+        if (opts_.tp >= 0) dopts.tp = opts_.tp;
+        if (opts_.aclgraph >= 0) dopts.aclgraph = (opts_.aclgraph != 0);
+        if (opts_.max_seq_len > 0) dopts.max_seq_len = opts_.max_seq_len;
+        if (!opts_.kv_dtype.empty()) {
+            dopts.kv_dtype = opts_.kv_dtype;
+            setenv("PROTO_KV_DTYPE", opts_.kv_dtype.c_str(), 1);
+        }
         int want_slots = resolve_slot_count(opts_.slots);
         if (want_slots > 8) want_slots = 8;  // device executor supports up to 8 slots
         dopts.slots = want_slots;
@@ -280,13 +287,23 @@ uint32_t Engine::next_request_seed(const SamplingParams& params) {
 
 GenerateResult Engine::generate(const GenerateRequest& req) {
     // Render chat template + tokenize before taking a slot (read-only tokenizer).
-    std::string prompt = render_qwen4_chat(req.messages, true, req.system_prompt);
+    std::string prompt = render_qwen4_chat_ex(req.messages, req.chat_opts, true, req.system_prompt);
     auto ids = tokenizer_.encode(prompt, true);
 
     // Apply sampling params
     SamplingParams params = req.sampling;
-    if (params.stop_tokens.empty()) {
+    if (!params.ignore_eos && params.stop_tokens.empty()) {
         params.stop_tokens.push_back(static_cast<int>(tokenizer_.eos_id()));
+    }
+    if (!params.ignore_eos) {
+        auto im_end = tokenizer_.encode("<|im_end|>", false);
+        if (im_end.size() == 1) {
+            int id = im_end[0];
+            if (std::find(params.stop_tokens.begin(), params.stop_tokens.end(), id) ==
+                params.stop_tokens.end()) {
+                params.stop_tokens.push_back(id);
+            }
+        }
     }
 
     if (device_exec_) {
@@ -306,10 +323,29 @@ GenerateResult Engine::generate(const GenerateRequest& req) {
     return run_loop(lease.fw(), sampler, std::move(ids), params, req.on_token, req.should_abort);
 }
 
+int Engine::active_slots() const {
+    if (scheduler_) return scheduler_->slot_capacity();
+    if (!forwards_.empty()) return static_cast<int>(forwards_.size());
+    return 1;
+}
+
+int Engine::active_world_size() const {
+    if (device_exec_) return device_exec_->world_size();
+    return 1;
+}
+
+std::string Engine::active_kv_dtype() const {
+    if (!opts_.kv_dtype.empty()) return opts_.kv_dtype;
+    if (const char* e = std::getenv("PROTO_KV_DTYPE")) {
+        if (*e) return std::string(e);
+    }
+    return "fp16";
+}
+
 GenerateResult Engine::complete(const std::string& prompt, const SamplingParams& params) {
     auto ids = tokenizer_.encode(prompt, false);
     SamplingParams p = params;
-    if (p.stop_tokens.empty()) {
+    if (!p.ignore_eos && p.stop_tokens.empty()) {
         p.stop_tokens.push_back(static_cast<int>(tokenizer_.eos_id()));
     }
     if (device_exec_) {
@@ -429,7 +465,19 @@ GenerateResult Engine::run_loop(
         std::string token_text = tokenizer_.decode_token(next);
         if (!stop) {
             text_acc += token_text;
-            if (on_token) on_token(token_text);
+            if (!params.stop_strings.empty()) {
+                std::string matched;
+                size_t spos = find_stop_string(text_acc, params.stop_strings, &matched);
+                if (spos != std::string::npos) {
+                    text_acc.resize(spos);
+                    result.stop_sequence = std::move(matched);
+                    stop = true;
+                } else if (on_token) {
+                    on_token(token_text);
+                }
+            } else if (on_token) {
+                on_token(token_text);
+            }
         }
 
         if (stop) {
