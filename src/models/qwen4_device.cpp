@@ -8215,6 +8215,7 @@ std::vector<float> DeviceQwen4Executor::forward_ex(const std::vector<int>& token
 }
 
 int DeviceQwen4Executor::slot_capacity() const { return impl_ ? impl_->slots : 0; }
+int DeviceQwen4Executor::max_seq_len() const { return impl_ ? impl_->max_seq : 0; }
 
 int DeviceQwen4Executor::slot_seq_len(int slot) const {
     Impl& im = *impl_;
@@ -9903,6 +9904,7 @@ void DeviceQwen4Executor::rollback_after_verify(int, int) {
     throw std::runtime_error("DeviceQwen4Executor: built without PROTO_HAS_ASCEND");
 }
 int DeviceQwen4Executor::slot_capacity() const { return 0; }
+int DeviceQwen4Executor::max_seq_len() const { return 0; }
 int DeviceQwen4Executor::slot_seq_len(int) const {
     throw std::runtime_error("DeviceQwen4Executor: built without PROTO_HAS_ASCEND");
 }

@@ -162,7 +162,10 @@ Engine::Engine(const EngineOptions& opts)
         models::DeviceQwen4Options dopts = models::DeviceQwen4Options::from_env();
         if (opts_.tp >= 0) dopts.tp = opts_.tp;
         if (opts_.aclgraph >= 0) dopts.aclgraph = (opts_.aclgraph != 0);
-        if (opts_.max_seq_len > 0) dopts.max_seq_len = opts_.max_seq_len;
+        if (opts_.max_seq_len > 0) {
+            dopts.max_seq_len = opts_.max_seq_len;
+            setenv("PROTO_DEVICE_MAX_SEQ", std::to_string(opts_.max_seq_len).c_str(), 1);
+        }
         if (!opts_.kv_dtype.empty()) {
             dopts.kv_dtype = opts_.kv_dtype;
             setenv("PROTO_KV_DTYPE", opts_.kv_dtype.c_str(), 1);

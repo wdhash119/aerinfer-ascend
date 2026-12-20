@@ -261,6 +261,8 @@ public:
     // --- multi-slot continuous batching (Phase 6) ---------------------------
     // Number of persistent slots configured in Options (1..kMaxSlots).
     int slot_capacity() const;
+    // Maximum sequence length (KV cache capacity per slot) allocated on device.
+    int max_seq_len() const;
     // Current token length tracked for slot (host-side; slot 0 == seq_len()).
     int slot_seq_len(int slot) const;
     // Clears only `slot` (GDN conv/delta state, PLE history, host sequence

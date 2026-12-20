@@ -263,7 +263,8 @@ struct Scheduler::Impl {
         if (W_ <= 0 || H_ <= 0 || vocab_ <= 0) {
             throw std::runtime_error("scheduler: invalid model config (W/H/vocab)");
         }
-        max_seq_ = parse_int_env("PROTO_DEVICE_MAX_SEQ", 4096);
+        max_seq_ = ex.max_seq_len();
+        if (max_seq_ <= 0) max_seq_ = parse_int_env("PROTO_DEVICE_MAX_SEQ", 4096);
         if (max_seq_ <= 0) max_seq_ = 4096;
         dummy_active.assign(static_cast<size_t>(nslots), 0);
         dummy_pos.assign(static_cast<size_t>(nslots), 0);
