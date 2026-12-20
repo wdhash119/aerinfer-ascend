@@ -132,7 +132,8 @@ struct Scheduler::Impl {
         bool spec_eligible = false;
         bool spec_active = false;
         bool spec_warmed = false;
-        std::vector<float> prompt_multi;  // [prefill_done * W] during prefill
+        int prompt_multi_base = 0;        // first prompt token index stored in prompt_multi
+        std::vector<float> prompt_multi;  // [(prefill_done - prompt_multi_base) * W] during prefill
         std::vector<float> spec_anchor;   // [W] main hidden at spec_pos-1
         int spec_first_token = -1;        // u at spec_pos
         int spec_pos = 0;                 // position of spec_first_token
@@ -174,6 +175,7 @@ struct Scheduler::Impl {
     int multi_spec_k4_max_g_ = 2;  // Phase 13: max G_total using K=4 (PROTO_MULTI_SPEC_K4_MAX_G)
     int multi_spec_k5_max_g_ = 0;  // Phase 13: max G_total using K=5 (PROTO_MULTI_SPEC_K5_MAX_G)
     bool mtp_chain_ = true;        // Phase 12B: chained D2D MTP draft (PROTO_MTP_CHAIN=0|1)
+    int mtp_warm_cap_ = 256;       // max tail prompt cells warmed for MTP (-1 = full, 0 = skip)
     bool trace = false;      // PROTO_SCHED_TRACE=1
     bool status_log_ = true; // PROTO_SCHED_LOG=0 to disable
     int status_interval_ms_ = 5000;  // PROTO_SCHED_STATUS_MS (default 5000)
@@ -314,6 +316,8 @@ struct Scheduler::Impl {
         multi_spec_k5_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K5_MAX_G", 0);
         if (multi_spec_k5_max_g_ < 0) multi_spec_k5_max_g_ = 0;
         mtp_chain_ = (parse_int_env("PROTO_MTP_CHAIN", 1) != 0);
+        mtp_warm_cap_ = parse_int_env("PROTO_MTP_WARM_CAP", 256);
+        if (mtp_warm_cap_ < -1) mtp_warm_cap_ = -1;
         {
             int cap_pos = parse_int_env("PROTO_DUMMY_CAP", 1024);
             if (cap_pos < 4) cap_pos = 1024;
@@ -388,6 +392,7 @@ struct Scheduler::Impl {
                  std::to_string(prefill_chunk) + " dummy_cap=" + std::to_string(dummy_cap_) +
                  " spec_k=" + std::to_string(spec_tokens) +
                  " sched_mtp=" + std::to_string(spec_mode_ ? 1 : 0) +
+                 " mtp_warm_cap=" + std::to_string(mtp_warm_cap_) +
                  " pair_graph=" + std::to_string(pair_graph_ ? 1 : 0) +
                  " trace=" + std::to_string(trace ? 1 : 0));
     }
@@ -648,10 +653,15 @@ struct Scheduler::Impl {
             r->spec_draft_row = -1;
             r->prompt_multi.clear();
             r->spec_anchor.clear();
+            r->prompt_multi_base = 0;
             if (r->spec_eligible) {
-                // One allocation up front for [P*W] prefill multi rows; freed
-                // right after the batched MTP warm.
-                r->prompt_multi.reserve(static_cast<size_t>(r->prompt_len) *
+                if (mtp_warm_cap_ >= 0 && r->prompt_len > mtp_warm_cap_ + 1) {
+                    r->prompt_multi_base = r->prompt_len - mtp_warm_cap_ - 1;
+                }
+                const int keep_rows = std::max(0, r->prompt_len - r->prompt_multi_base);
+                // One allocation up front for [keep_rows*W] prefill multi rows;
+                // freed right after the batched MTP warm.
+                r->prompt_multi.reserve(static_cast<size_t>(keep_rows) *
                                         static_cast<size_t>(W_));
                 r->spec_anchor.reserve(static_cast<size_t>(W_));
             }
@@ -838,8 +848,9 @@ struct Scheduler::Impl {
         }
         if (r.spec_eligible) {
             const int P = r.prompt_len;
+            const int expected_rows = P - r.prompt_multi_base;
             const size_t W = static_cast<size_t>(W_);
-            if (static_cast<int>(r.prompt_multi.size()) != P * static_cast<int>(W)) {
+            if (static_cast<int>(r.prompt_multi.size()) != expected_rows * static_cast<int>(W)) {
                 throw std::runtime_error("scheduler: prompt_multi size mismatch at prefill end");
             }
             r.spec_active = true;
@@ -847,8 +858,9 @@ struct Scheduler::Impl {
             r.spec_pos = P;
             r.spec_first_token = tok_id;
             r.spec_anchor.resize(W);
+            const size_t anchor_row = static_cast<size_t>((P - 1) - r.prompt_multi_base);
             std::memcpy(r.spec_anchor.data(),
-                        r.prompt_multi.data() + static_cast<size_t>(P - 1) * W,
+                        r.prompt_multi.data() + anchor_row * W,
                         W * sizeof(float));
             if (trace) {
                 LOG_INFO("sched trace: prefill complete spec req=" + std::to_string(r.id) +
@@ -883,11 +895,9 @@ struct Scheduler::Impl {
         }
         const int G = static_cast<int>(grp.size());
         int min_rem = grp[0]->prompt_len - grp[0]->prefill_done;
-        bool want_multi = false;
         for (Req* r : grp) {
             const int rem = r->prompt_len - r->prefill_done;
             if (rem < min_rem) min_rem = rem;
-            if (r->spec_eligible) want_multi = true;
         }
         const int max_steps_for_g = 256 / G;
         const int target_chunk = prefill_chunk_adaptive_
@@ -895,6 +905,13 @@ struct Scheduler::Impl {
                                      : std::min(prefill_chunk, max_steps_for_g);
         int steps = std::min(target_chunk, min_rem);
         if (steps <= 0) return;
+        bool want_multi = false;
+        for (Req* r : grp) {
+            if (r->spec_eligible && r->prefill_done + steps > r->prompt_multi_base) {
+                want_multi = true;
+                break;
+            }
+        }
 
         const int R = G * steps;
         one_slot_.clear();
@@ -931,12 +948,16 @@ struct Scheduler::Impl {
         }
         for (int g = 0; g < G; ++g) {
             Req& r = *grp[static_cast<size_t>(g)];
+            const int chunk_start = r.prefill_done;
             r.prefill_done += steps;
-            if (r.spec_eligible) {
-                const size_t base = static_cast<size_t>(g) * stride_w;
+            if (r.spec_eligible && r.prefill_done > r.prompt_multi_base) {
+                const int skip = std::max(0, r.prompt_multi_base - chunk_start);
+                const size_t base = static_cast<size_t>(g) * stride_w +
+                                    static_cast<size_t>(skip) * static_cast<size_t>(W_);
+                const size_t end = static_cast<size_t>(g) * stride_w + stride_w;
                 r.prompt_multi.insert(r.prompt_multi.end(),
                                       multi_tmp_.begin() + static_cast<long>(base),
-                                      multi_tmp_.begin() + static_cast<long>(base + stride_w));
+                                      multi_tmp_.begin() + static_cast<long>(end));
             }
         }
         status_prefill_toks_ += R;
@@ -991,7 +1012,8 @@ struct Scheduler::Impl {
         }
         one_slot_.clear();
         one_slot_.push_back(r.slot);
-        const bool want_multi = r.spec_eligible;
+        const int chunk_start = r.prefill_done;
+        const bool want_multi = r.spec_eligible && (chunk_start + n > r.prompt_multi_base);
         if (want_multi) multi_tmp_.resize(static_cast<size_t>(n) * static_cast<size_t>(W_));
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<std::vector<float>> rows =
@@ -1005,8 +1027,11 @@ struct Scheduler::Impl {
         r.prefill_done += n;
         status_prefill_toks_ += n;
         if (want_multi) {
+            const int skip = std::max(0, r.prompt_multi_base - chunk_start);
+            const size_t off = static_cast<size_t>(skip) * static_cast<size_t>(W_);
             const size_t got = static_cast<size_t>(n) * static_cast<size_t>(W_);
-            r.prompt_multi.insert(r.prompt_multi.end(), multi_tmp_.begin(),
+            r.prompt_multi.insert(r.prompt_multi.end(),
+                                  multi_tmp_.begin() + static_cast<long>(off),
                                   multi_tmp_.begin() + static_cast<long>(got));
         }
         const bool prefill_done = (r.prefill_done >= r.prompt_len);
@@ -1026,6 +1051,19 @@ struct Scheduler::Impl {
                               100.0 * r.prefill_done / r.prompt_len, n, fwd_ms,
                               fmt_rate(chunk_rate).c_str(), avg_rate);
                 LOG_INFO(b);
+                const auto& pf = ex.last_profile();
+                if (pf.op_launches > 0.0) {
+                    char pb[440];
+                    std::snprintf(pb, sizeof(pb),
+                                  "sched: pf_prof staging=%.1f hc=%.1f gdn=%.1f(c=%.1f r=%.1f o=%.1f) "
+                                  "qsa=%.1f(d=%.1f kv=%.1f a=%.1f) moe=%.1f(rt=%.1f sh=%.1f ro=%.1f wt=%.1f) "
+                                  "ple=%.1f head=%.1f d2h=%.1f sync=%.1f host=%.1f ops=%.0f",
+                                  pf.staging_ms, pf.hc_ms, pf.gdn_ms, pf.gdn_conv_ms, pf.gdn_recurrent_ms, pf.gdn_rest_ms,
+                                  pf.qsa_ms, pf.qsa_dense_ms, pf.qsa_kv_ms, pf.qsa_attn_ms,
+                                  pf.moe_ms, pf.moe_router_ms, pf.moe_shared_ms, pf.moe_routed_ms, pf.moe_weighted_ms,
+                                  pf.ple_ms, pf.head_ms, pf.d2h_ms, pf.sync_ms, pf.host_ms, pf.op_launches);
+                    LOG_INFO(pb);
+                }
             }
         }
         if (trace) {
@@ -1062,17 +1100,22 @@ struct Scheduler::Impl {
                   [](const Req* a, const Req* b) { return a->slot < b->slot; });
         const size_t W = static_cast<size_t>(W_);
         int maxP = 0;
-        for (Req* r : ready) maxP = std::max(maxP, r->prompt_len);
+        int min_base = ready[0]->prompt_multi_base;
+        for (Req* r : ready) {
+            maxP = std::max(maxP, r->prompt_len);
+            min_base = std::min(min_base, r->prompt_multi_base);
+        }
+        if (min_base < 0) min_base = 0;
         const auto t0 = std::chrono::steady_clock::now();
         int cells = 0;
         int batches = 0;
         int gmax = 0;
         std::vector<Req*> grp;
         grp.reserve(ready.size());
-        for (int t = 0; t + 1 < maxP; ++t) {
+        for (int t = min_base; t + 1 < maxP; ++t) {
             grp.clear();
             for (Req* r : ready) {
-                if (t + 1 < r->prompt_len) grp.push_back(r);
+                if (t >= r->prompt_multi_base && t + 1 < r->prompt_len) grp.push_back(r);
             }
             if (grp.empty()) continue;
             const int G = static_cast<int>(grp.size());
@@ -1082,8 +1125,9 @@ struct Scheduler::Impl {
             warm_multi_.resize(static_cast<size_t>(G) * W);
             for (int g = 0; g < G; ++g) {
                 Req* r = grp[static_cast<size_t>(g)];
+                const size_t row = static_cast<size_t>(t - r->prompt_multi_base);
                 std::memcpy(warm_multi_.data() + static_cast<size_t>(g) * W,
-                            r->prompt_multi.data() + static_cast<size_t>(t) * W,
+                            r->prompt_multi.data() + row * W,
                             W * sizeof(float));
                 warm_slots_.push_back(r->slot);
                 warm_toks_.push_back(r->prompt_ids[static_cast<size_t>(t) + 1]);
@@ -1106,11 +1150,12 @@ struct Scheduler::Impl {
             r->spec_warmed = true;
             release_prompt_multi(*r);
         }
-        if (trace) {
-            LOG_INFO("sched trace: warm batch slots=[" + slot_list + "] maxP=" +
-                     std::to_string(maxP) + " cells=" + std::to_string(cells) + " batches=" +
-                     std::to_string(batches) + " Gmax=" + std::to_string(gmax) + " ms=" +
-                     std::to_string(static_cast<long long>(warm_ms)));
+        if (status_log_ || trace) {
+            char wb[192];
+            std::snprintf(wb, sizeof(wb),
+                          "sched: mtp warm slots=[%s] maxP=%d cells=%d batches=%d Gmax=%d %.1fms",
+                          slot_list.c_str(), maxP, cells, batches, gmax, warm_ms);
+            LOG_INFO(wb);
         }
     }
 
