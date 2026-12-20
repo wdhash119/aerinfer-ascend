@@ -118,8 +118,10 @@ constexpr int kBatchT = 2;
 // Phase 6/7: maximum batch rows (slots <= 8; Phase 7 generic row batches up
 // to 32 rows). Only scratch/staging capacities scale with this constant.
 constexpr int kMaxBatch = 256;
-// Phase 7 Core-2: per-group rollback alt state (up to 4 pair-verify groups).
+// Phase 7/11A: per-group rollback alt state (up to 8 groups x 2 snapshots for
+// K=2 / steps=3 multi-slot verify).
 constexpr int kAltGroups = 8;
+constexpr int kAltMaxSnaps = 2 * kAltGroups;
 
 // Row source descriptor for load-time packing: row `row` of tensor `t` (all
 // zeros when t == nullptr); optional col_map selects K columns of the row.
@@ -550,6 +552,7 @@ struct RankState {
     bool graphP_valid = false;
     bool graphP_has_topk = false;
     int graphP_G = 0;
+    int graphP_steps = 0;
     uint64_t captured_opsP = 0;
     int graphP_stack_cur = 0;  // final multi-stack buffer index of the captured body
     // snapshot buffers for batch-graph capture (slots x state full copy; only
@@ -654,6 +657,7 @@ struct DeviceQwen4Executor::Impl {
     // Phase 7 Core-2: last verify_pairs_step record (for rollback_verify_keep).
     bool last_verify_valid = false;
     int last_verify_G = 0;
+    int last_verify_steps = 0;
     std::vector<int> last_verify_slots;
     std::vector<int> last_verify_pos0;
     DeviceQwen4Executor::StageProfile last_prof;
@@ -1183,7 +1187,7 @@ struct DeviceQwen4Executor::Impl {
     // Phase 7c: greedy argmax per row from host fp16 logits (global token-id
     // ascending first-max, same tie-break as std::max_element on fp32 logits).
     void host_logits_argmax(int rows, std::vector<int>& argmax_out) const;
-    bool ensure_pair_graph(int G, int Sm_graph);
+    bool ensure_pair_graph(int G, int steps, int Sm_graph);
     void prepare_batch_slots_host(const std::vector<int>& slots, const std::vector<int>& ids,
                                   const std::vector<int>& positions, bool need_ple);
     void run_batch_slots_step(const std::vector<int>& slots, const std::vector<int>& ids,
@@ -1839,8 +1843,8 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
     for (int g = 0; g < n_gdn; ++g) {
         // Phase 7 Core-2: kAltGroups per-group rollback slices; group 0 starts
         // at offset 0 so the legacy T=2 slot-0 alt path is unchanged.
-        if (!rs.alt_gconv[static_cast<size_t>(g)].alloc(kAltGroups * slot0_gconv_bytes) ||
-            !rs.alt_gdn[static_cast<size_t>(g)].alloc(kAltGroups * slot0_gdn_bytes))
+        if (!rs.alt_gconv[static_cast<size_t>(g)].alloc(kAltMaxSnaps * slot0_gconv_bytes) ||
+            !rs.alt_gdn[static_cast<size_t>(g)].alloc(kAltMaxSnaps * slot0_gdn_bytes))
             throw std::runtime_error("alt state alloc failed");
     }
     rs.ple_hist.assign(static_cast<size_t>(slots) *
@@ -2006,7 +2010,7 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
         up_f32_raw(rs.ple_d_w3, w3);
         A32(rs.ple_d_hist, static_cast<size_t>(slots) * static_cast<size_t>(ple_hist_len) *
                                static_cast<size_t>(W));
-        if (!rs.alt_ple_hist.alloc(kAltGroups * slot0_ple_bytes))
+        if (!rs.alt_ple_hist.alloc(kAltMaxSnaps * slot0_ple_bytes))
             throw std::runtime_error("alt ple hist alloc failed");
         A32(rs.ple_d_hist_shift, static_cast<size_t>(8) * static_cast<size_t>(W));
         A32(rs.ple_d_stack_f32, BT * static_cast<size_t>(W));
@@ -4898,11 +4902,12 @@ bool DeviceQwen4Executor::Impl::ple_device_inject_rows(RankState& rs, aclrtStrea
                              ACL_FLOAT) ||
                     !op_muls(st, ws, n_row, 1.0f, hist_u8 + 8u * row_bytes, {W64}, ACL_FLOAT))
                     return fail(rs, "ple vec row hist shift");
-                if (alt_mode && (rr % steps) == 0) {
+                const int st_t = rr % steps;
+                if (alt_mode && st_t < steps - 1) {
                     double a0 = rs.profile ? now_ms() : 0.0;
                     if (!op_muls(st, ws, hist_u8, 1.0f,
                                  off32(rs.alt_ple_hist.ptr(),
-                                       static_cast<int64_t>(g) * hist_elems),
+                                       (static_cast<int64_t>(st_t) * G + g) * hist_elems),
                                  {ple_hist_len, W64}, ACL_FLOAT))
                         return fail(rs, "alt ple hist copy rows");
                     prof_mark(rs, st, 17, a0);
@@ -4940,12 +4945,14 @@ bool DeviceQwen4Executor::Impl::ple_device_inject_rows(RankState& rs, aclrtStrea
             // Core-2 verify mode: after each group's first token (t=0) the group's
             // updated history block [hist_len, W] is copied to alt_ple_hist[g]
             // (fixed offset, visible inside a captured graph).
-            if (alt_mode && (rr % steps) == 0) {
+            const int st_t = rr % steps;
+            if (alt_mode && st_t < steps - 1) {
                 double a0 = rs.profile ? now_ms() : 0.0;
                 if (!op_muls(st, ws,
                              off32(rs.row_ple_hist.ptr(), static_cast<int64_t>(g) * hist_elems),
                              1.0f,
-                             off32(rs.alt_ple_hist.ptr(), static_cast<int64_t>(g) * hist_elems),
+                             off32(rs.alt_ple_hist.ptr(),
+                                   (static_cast<int64_t>(st_t) * G + g) * hist_elems),
                              {ple_hist_len, W}, ACL_FLOAT))
                     return fail(rs, "alt ple hist copy rows");
                 prof_mark(rs, st, 17, a0);
@@ -5012,12 +5019,14 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                                       static_cast<int64_t>(t) * Cc),
                            ACL_FLOAT16))
                 return fail(rs, "gdn alt conv out writeback");
-            if (t == 0) {
+            if (t < steps - 1) {
                 double a0 = rs.profile ? now_ms() : 0.0;
                 if (!op_index_select_rows(
                         st, ws, rs.gconv_state[static_cast<size_t>(gidx)].ptr(), rs.slots,
                         static_cast<int64_t>(4) * Cc, ACL_FLOAT16, rs.group_slots_i32.ptr(),
-                        G, rs.alt_gconv[static_cast<size_t>(gidx)].ptr()))
+                        G,
+                        off16(rs.alt_gconv[static_cast<size_t>(gidx)].ptr(),
+                              static_cast<int64_t>(t) * G * 4 * Cc)))
                     return fail(rs, "alt conv state gather");
                 prof_mark(rs, st, 17, a0);
             }
@@ -5168,12 +5177,13 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                         off16(rs.gdn_zsig.ptr(), tg * vd_l), G, nk_l, nv_l, dh, rs.slots, G,
                         inv_sqrt_dh))
                     return fail(rs, "recurrent_gdn_v310 rows GM");
-                if (alt_mode && t == 0) {
+                if (alt_mode && t < steps - 1) {
                     double a0 = rs.profile ? now_ms() : 0.0;
                     if (!op_index_select_rows(
                             st, ws, rs.gdn_state[static_cast<size_t>(gidx)].ptr(), rs.slots,
                             gdn_state_elems, ACL_FLOAT16, rs.group_slots_i32.ptr(), G,
-                            rs.alt_gdn[static_cast<size_t>(gidx)].ptr()))
+                            off16(rs.alt_gdn[static_cast<size_t>(gidx)].ptr(),
+                                  static_cast<int64_t>(t) * G * gdn_state_elems)))
                         return fail(rs, "alt gdn state gather GM");
                     prof_mark(rs, st, 17, a0);
                 }
@@ -5221,12 +5231,13 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                         rs.gdn_step_g.ptr(), nullptr, rs.gdn_step_out.ptr(), G, nk_l, nv_l, dh,
                         rs.slots, G, inv_sqrt_dh))
                     return fail(rs, "recurrent_gdn_v310 rows GM");
-                if (alt_mode && t == 0) {
+                if (alt_mode && t < steps - 1) {
                     double a0 = rs.profile ? now_ms() : 0.0;
                     if (!op_index_select_rows(
                             st, ws, rs.gdn_state[static_cast<size_t>(gidx)].ptr(), rs.slots,
                             gdn_state_elems, ACL_FLOAT16, rs.group_slots_i32.ptr(), G,
-                            rs.alt_gdn[static_cast<size_t>(gidx)].ptr()))
+                            off16(rs.alt_gdn[static_cast<size_t>(gidx)].ptr(),
+                                  static_cast<int64_t>(t) * G * gdn_state_elems)))
                         return fail(rs, "alt gdn state gather GM");
                     prof_mark(rs, st, 17, a0);
                 }
@@ -5639,14 +5650,16 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
     }
 }
 
-bool DeviceQwen4Executor::Impl::ensure_pair_graph(int G, int Sm_graph) {
-    // Phase 7/10: lazy capture of the pair-G dynamic-slot verify graph
-    // (G in {2, 4, 8} groups x 2 tokens = 2*G slot-major rows). If G changes,
-    // the previous graphP is destroyed first so we stay within the 310P
-    // 2-graph hardware limit.
+bool DeviceQwen4Executor::Impl::ensure_pair_graph(int G, int steps, int Sm_graph) {
+    // Phase 7/10/11A: lazy capture of the dynamic-slot verify graph
+    // (G in {2, 4, 8} groups x steps in {2, 3} tokens = steps*G slot-major rows).
+    // If G or steps changes, the previous graphP is destroyed first so we stay
+    // within the 310P 2-graph hardware limit.
     bool need_capture = false;
     for (int r = 0; r < world; ++r) {
-        if (ranks[r] && (!ranks[r]->graphP_valid || ranks[r]->graphP_G != G)) need_capture = true;
+        if (ranks[r] && (!ranks[r]->graphP_valid || ranks[r]->graphP_G != G ||
+                         ranks[r]->graphP_steps != steps))
+            need_capture = true;
     }
     if (!need_capture) return true;
     tp.run_all([&](int r) {
@@ -5656,15 +5669,16 @@ bool DeviceQwen4Executor::Impl::ensure_pair_graph(int G, int Sm_graph) {
             rs.graphP.destroy();
             rs.graphP_valid = false;
             rs.graphP_G = 0;
+            rs.graphP_steps = 0;
         }
         snapshot_states_full_rank(rs, tp.stream(r));
     });
     check_errors("pair graph snapshot");
-    const int R = G * 2;
+    const int R = G * steps;
     tp.run_all([&](int r) {
         RankState& rs = *ranks[r];
         if (rs.err) return;
-        if (!w4a8_full_body_rows(rs, r, G, 2, R, Sm_graph, true, true, tp.stream(r),
+        if (!w4a8_full_body_rows(rs, r, G, steps, R, Sm_graph, true, true, tp.stream(r),
                                  tp.workspace(r)))
             rs.err = true;
     });
@@ -5692,7 +5706,7 @@ bool DeviceQwen4Executor::Impl::ensure_pair_graph(int G, int Sm_graph) {
     tp.run_all([&](int r) {
         RankState& rs = *ranks[r];
         if (rs.err) return;
-        if (!w4a8_full_body_rows(rs, r, G, 2, R, Sm_graph, true, true, tp.stream(r),
+        if (!w4a8_full_body_rows(rs, r, G, steps, R, Sm_graph, true, true, tp.stream(r),
                                  tp.workspace(r)))
             rs.err = true;
     });
@@ -5708,11 +5722,14 @@ bool DeviceQwen4Executor::Impl::ensure_pair_graph(int G, int Sm_graph) {
         rs.graphP_stack_cur = rs.stack_cur;
         rs.graphP_has_topk = topk_in_graph && !argmax_dev_disabled.load();
         rs.graphP_G = G;
+        rs.graphP_steps = steps;
         rs.graphP_valid = true;
     });
     check_errors("pair graph end_capture");
-    LOG_INFO(std::string("qwen4_device: pair-") + std::to_string(G) + " (G=" + std::to_string(G) +
-             ", steps=2, Sm=" + std::to_string(Sm_graph) + ") ACLGraph captured per rank in " +
+    LOG_INFO(std::string("qwen4_device: ") + (steps == 3 ? "triple-" : "pair-") +
+             std::to_string(G) + " (G=" + std::to_string(G) +
+             ", steps=" + std::to_string(steps) + ", Sm=" + std::to_string(Sm_graph) +
+             ") ACLGraph captured per rank in " +
              std::to_string(static_cast<long long>(now_ms() - t_cap0)) + " ms, " +
              std::to_string(ranks[0] ? ranks[0]->captured_opsP : 0ull) +
              " device op launches");
@@ -5748,7 +5765,7 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
         (pair_kv_window > 0 && pair_kv_window < max_seq) ? pair_kv_window : max_seq;
     const bool valid_pair_g = (G == 2 || G == 4 || G == 8);
     const bool use_pair_graph = allow_pair_graph && alt_mode && pair_graph && graph_active &&
-                                valid_pair_g && steps == 2 && max_pos < Sm_graph;
+                                valid_pair_g && (steps == 2 || steps == 3) && max_pos < Sm_graph;
     int Sm_eff = max_seq;
     if (use_pair_graph) {
         Sm_eff = Sm_graph;
@@ -5837,7 +5854,7 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
         last_prof.staging_ms += now_ms() - t_stage0;
     }
     if (use_pair_graph) {
-        if (!ensure_pair_graph(G, Sm_graph))
+        if (!ensure_pair_graph(G, steps, Sm_graph))
             throw std::runtime_error("qwen4_device: pair graph capture failed");
         tp.run_all([&](int r) {
             RankState& rs = *ranks[r];
@@ -7421,12 +7438,16 @@ void DeviceQwen4Executor::verify_pairs_step(const std::vector<int>& slots,
     if (!im.ok_flag) throw std::runtime_error("DeviceQwen4Executor: not initialized");
     const int G = static_cast<int>(slots.size());
     if (G <= 0 || G > kAltGroups)
-        throw std::runtime_error("verify_pairs_step: groups must be 1..4");
+        throw std::runtime_error("verify_pairs_step: groups must be 1..8");
     if (G > im.slots) throw std::runtime_error("verify_pairs_step: too many slots");
     if (!im.moe_w4a8) throw std::runtime_error("verify_pairs_step: requires moe_w4a8");
-    const int R = 2 * G;
+    const int steps =
+        (static_cast<int>(tokens.size()) % G == 0) ? (static_cast<int>(tokens.size()) / G) : 0;
+    if (steps != 2 && steps != 3)
+        throw std::runtime_error("verify_pairs_step: steps per group must be 2 or 3");
+    const int R = steps * G;
     if (static_cast<int>(tokens.size()) != R || static_cast<int>(positions.size()) != R)
-        throw std::runtime_error("verify_pairs_step: tokens/positions size must be 2*G");
+        throw std::runtime_error("verify_pairs_step: tokens/positions size must be steps*G");
     for (int g = 0; g < G; ++g) {
         const int s = slots[static_cast<size_t>(g)];
         if (s < 0 || s >= im.slots)
@@ -7435,33 +7456,36 @@ void DeviceQwen4Executor::verify_pairs_step(const std::vector<int>& slots,
             if (slots[static_cast<size_t>(c)] == s)
                 throw std::runtime_error("verify_pairs_step: duplicate slot");
         }
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < steps; ++t) {
             const int pos =
-                positions[static_cast<size_t>(g) * 2u + static_cast<size_t>(t)];
+                positions[static_cast<size_t>(g) * static_cast<size_t>(steps) +
+                          static_cast<size_t>(t)];
             if (pos < 0 || pos >= im.max_seq)
                 throw std::runtime_error("verify_pairs_step: position out of range");
+            if (t > 0 &&
+                pos != positions[static_cast<size_t>(g) * static_cast<size_t>(steps) +
+                                 static_cast<size_t>(t - 1)] +
+                           1)
+                throw std::runtime_error(
+                    "verify_pairs_step: positions within a group must be consecutive");
         }
-        if (positions[static_cast<size_t>(g) * 2u + 1u] !=
-            positions[static_cast<size_t>(g) * 2u] + 1)
-            throw std::runtime_error(
-                "verify_pairs_step: positions[2g+1] must equal positions[2g]+1");
     }
     im.reset_prof();
     const double t_start = now_ms();
     int out_rows = 0;
-    // Phase 7c: write directly into the caller's logits_out / multi_out (no
-    // local buffers, no zero fill, no move).
-    im.run_rows(slots, 2, tokens, positions, /*all_logits=*/true, /*alt_mode=*/true,
+    // Phase 7c/11A: write directly into the caller's logits_out / multi_out.
+    im.run_rows(slots, steps, tokens, positions, /*all_logits=*/true, /*alt_mode=*/true,
                 /*allow_pair_graph=*/true, &logits_out, out_rows, multi_out);
     if (out_rows != R)
         throw std::runtime_error("verify_pairs_step: internal row count mismatch");
     im.last_verify_valid = true;
     im.last_verify_G = G;
+    im.last_verify_steps = steps;
     im.last_verify_slots = slots;
     im.last_verify_pos0.resize(static_cast<size_t>(G));
     for (int g = 0; g < G; ++g)
         im.last_verify_pos0[static_cast<size_t>(g)] =
-            positions[static_cast<size_t>(g) * 2u];
+            positions[static_cast<size_t>(g) * static_cast<size_t>(steps)];
     im.last_prof.total_ms = now_ms() - t_start;
 }
 
@@ -7537,12 +7561,16 @@ void DeviceQwen4Executor::verify_pairs_step_argmax(
     if (!im.ok_flag) throw std::runtime_error("DeviceQwen4Executor: not initialized");
     const int G = static_cast<int>(slots.size());
     if (G <= 0 || G > kAltGroups)
-        throw std::runtime_error("verify_pairs_step_argmax: groups must be 1..4");
+        throw std::runtime_error("verify_pairs_step_argmax: groups must be 1..8");
     if (G > im.slots) throw std::runtime_error("verify_pairs_step_argmax: too many slots");
     if (!im.moe_w4a8) throw std::runtime_error("verify_pairs_step_argmax: requires moe_w4a8");
-    const int R = 2 * G;
+    const int steps =
+        (static_cast<int>(tokens.size()) % G == 0) ? (static_cast<int>(tokens.size()) / G) : 0;
+    if (steps != 2 && steps != 3)
+        throw std::runtime_error("verify_pairs_step_argmax: steps per group must be 2 or 3");
+    const int R = steps * G;
     if (static_cast<int>(tokens.size()) != R || static_cast<int>(positions.size()) != R)
-        throw std::runtime_error("verify_pairs_step_argmax: tokens/positions size must be 2*G");
+        throw std::runtime_error("verify_pairs_step_argmax: tokens/positions size must be steps*G");
     for (int g = 0; g < G; ++g) {
         const int s = slots[static_cast<size_t>(g)];
         if (s < 0 || s >= im.slots)
@@ -7551,32 +7579,36 @@ void DeviceQwen4Executor::verify_pairs_step_argmax(
             if (slots[static_cast<size_t>(c)] == s)
                 throw std::runtime_error("verify_pairs_step_argmax: duplicate slot");
         }
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < steps; ++t) {
             const int pos =
-                positions[static_cast<size_t>(g) * 2u + static_cast<size_t>(t)];
+                positions[static_cast<size_t>(g) * static_cast<size_t>(steps) +
+                          static_cast<size_t>(t)];
             if (pos < 0 || pos >= im.max_seq)
                 throw std::runtime_error("verify_pairs_step_argmax: position out of range");
+            if (t > 0 &&
+                pos != positions[static_cast<size_t>(g) * static_cast<size_t>(steps) +
+                                 static_cast<size_t>(t - 1)] +
+                           1)
+                throw std::runtime_error(
+                    "verify_pairs_step_argmax: positions within a group must be consecutive");
         }
-        if (positions[static_cast<size_t>(g) * 2u + 1u] !=
-            positions[static_cast<size_t>(g) * 2u] + 1)
-            throw std::runtime_error(
-                "verify_pairs_step_argmax: positions[2g+1] must equal positions[2g]+1");
     }
     im.reset_prof();
     const double t_start = now_ms();
     int out_rows = 0;
-    im.run_rows(slots, 2, tokens, positions, /*all_logits=*/true, /*alt_mode=*/true,
+    im.run_rows(slots, steps, tokens, positions, /*all_logits=*/true, /*alt_mode=*/true,
                 /*allow_pair_graph=*/true, /*out_flat=*/nullptr, out_rows, multi_out,
                 /*argmax_mode=*/1, &argmax_out);
     if (out_rows != R)
         throw std::runtime_error("verify_pairs_step_argmax: internal row count mismatch");
     im.last_verify_valid = true;
     im.last_verify_G = G;
+    im.last_verify_steps = steps;
     im.last_verify_slots = slots;
     im.last_verify_pos0.resize(static_cast<size_t>(G));
     for (int g = 0; g < G; ++g)
         im.last_verify_pos0[static_cast<size_t>(g)] =
-            positions[static_cast<size_t>(g) * 2u];
+            positions[static_cast<size_t>(g) * static_cast<size_t>(steps)];
     im.last_prof.total_ms = now_ms() - t_start;
 }
 
@@ -7586,15 +7618,16 @@ void DeviceQwen4Executor::rollback_verify_keep(const std::vector<int>& keep) {
     if (!im.last_verify_valid)
         throw std::runtime_error("rollback_verify_keep: no prior verify_pairs_step");
     const int G = im.last_verify_G;
+    const int steps = im.last_verify_steps;
     if (static_cast<int>(keep.size()) != G)
         throw std::runtime_error(
             "rollback_verify_keep: keep size must equal last verify group count");
     bool any_restore = false;
     for (int g = 0; g < G; ++g) {
         const int k = keep[static_cast<size_t>(g)];
-        if (k != 1 && k != 2)
-            throw std::runtime_error("rollback_verify_keep: keep values must be 1 or 2");
-        if (k == 1) any_restore = true;
+        if (k < 1 || k > steps)
+            throw std::runtime_error("rollback_verify_keep: keep value out of range");
+        if (k < steps) any_restore = true;
     }
     if (any_restore) {
         im.tp.run_all([&](int r) {
@@ -7613,18 +7646,20 @@ void DeviceQwen4Executor::rollback_verify_keep(const std::vector<int>& keep) {
             const int64_t hist_elems = static_cast<int64_t>(im.ple_hist_len) * im.W;
             const size_t ple_bytes = static_cast<size_t>(hist_elems) * 4u;
             for (int g = 0; g < G; ++g) {
-                if (keep[static_cast<size_t>(g)] != 1) continue;
+                const int k = keep[static_cast<size_t>(g)];
+                if (k >= steps) continue;
+                const int64_t snap = static_cast<int64_t>(k - 1) * G + g;
                 const int slot = im.last_verify_slots[static_cast<size_t>(g)];
                 for (int li = 0; li < rs.n_gdn; ++li) {
                     const size_t lii = static_cast<size_t>(li);
                     void* gdst = off16(rs.gconv_state[lii].ptr(),
                                        static_cast<int64_t>(slot) * gconv_elems);
                     const void* gsrc = off16(rs.alt_gconv[lii].ptr(),
-                                             static_cast<int64_t>(g) * gconv_elems);
+                                             snap * gconv_elems);
                     void* ddst = off16(rs.gdn_state[lii].ptr(),
                                        static_cast<int64_t>(slot) * gdn_elems);
                     const void* dsrc = off16(rs.alt_gdn[lii].ptr(),
-                                             static_cast<int64_t>(g) * gdn_elems);
+                                             snap * gdn_elems);
                     if (aclrtMemcpyAsync(gdst, gconv_bytes, gsrc, gconv_bytes,
                                          ACL_MEMCPY_DEVICE_TO_DEVICE, st) != ACL_SUCCESS ||
                         aclrtMemcpyAsync(ddst, gdn_bytes, dsrc, gdn_bytes,
@@ -7637,7 +7672,7 @@ void DeviceQwen4Executor::rollback_verify_keep(const std::vector<int>& keep) {
                     void* pdst = off32(rs.ple_d_hist.ptr(),
                                        static_cast<int64_t>(slot) * hist_elems);
                     const void* psrc = off32(rs.alt_ple_hist.ptr(),
-                                             static_cast<int64_t>(g) * hist_elems);
+                                             snap * hist_elems);
                     if (aclrtMemcpyAsync(pdst, ple_bytes, psrc, ple_bytes,
                                          ACL_MEMCPY_DEVICE_TO_DEVICE, st) != ACL_SUCCESS) {
                         im.fail(rs, "rollback_verify_keep ple copy");
@@ -7653,7 +7688,7 @@ void DeviceQwen4Executor::rollback_verify_keep(const std::vector<int>& keep) {
     for (int g = 0; g < G; ++g) {
         const int slot = im.last_verify_slots[static_cast<size_t>(g)];
         const int pos0 = im.last_verify_pos0[static_cast<size_t>(g)];
-        const int target = pos0 + (keep[static_cast<size_t>(g)] == 1 ? 1 : 2);
+        const int target = pos0 + keep[static_cast<size_t>(g)];
         auto& sv = im.slot_seq_ids[static_cast<size_t>(slot)];
         if (static_cast<int>(sv.size()) > target)
             sv.resize(static_cast<size_t>(target));
@@ -7663,6 +7698,7 @@ void DeviceQwen4Executor::rollback_verify_keep(const std::vector<int>& keep) {
     }
     im.last_verify_valid = false;
     im.last_verify_G = 0;
+    im.last_verify_steps = 0;
     im.last_verify_slots.clear();
     im.last_verify_pos0.clear();
 }
