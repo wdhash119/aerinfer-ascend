@@ -601,7 +601,10 @@ struct Scheduler::Impl {
             r->prefill_finished = false;
             r->feed_token = -1;
             r->feed_pos = 0;
-            r->spec_eligible = spec_mode_ && r->params.temperature <= 0.0f;
+            // Allow non-greedy requests onto the ACLGraph MTP verify path as well
+            // (verify_pairs_step replays the captured pair-G graph with full logits
+            // and host sampling, avoiding the ~173 ms/tok eager forward_rows fallback).
+            r->spec_eligible = spec_mode_;
             r->spec_active = false;
             r->spec_warmed = false;
             r->spec_first_token = -1;
