@@ -1,11 +1,11 @@
-// tools/bench.cpp — fixed-workload baseline benchmark (proto-bench).
+// tools/bench.cpp — fixed-workload baseline benchmark (aerinfer-bench).
 //
 // Follows the engine-tuning-kit baseline-record methodology: a fixed prompt,
 // greedy decode, a warm-up pass, repeated runs, median reported. Kept separate
 // from the engine so the measurement driver never goes through the code being
 // measured (only the model forward).
 //
-// Usage: proto-bench <model.gguf> [--device cpu|ascend] [--prompt "..."]
+// Usage: aerinfer-bench <model.gguf> [--device cpu|ascend] [--prompt "..."]
 //                    [--decode N] [--runs R] [--warmup W] [--spec-k K]
 //
 // Engine selection: with --device ascend and PROTO_ENGINE != legacy (default
@@ -273,7 +273,7 @@ void run_spec_bench(ForwardT& fw, const std::vector<int>& ids, int decode_steps,
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-                     "Usage: proto-bench <model.gguf> [--device cpu|ascend] [--prompt \"...\"]\n"
+                     "Usage: aerinfer-bench <model.gguf> [--device cpu|ascend] [--prompt \"...\"]\n"
                      "                   [--decode N] [--runs R] [--warmup W] [--spec-k K]\n"
                      "                   [--slots S] [--concurrency C]\n");
         return 1;

@@ -118,7 +118,7 @@ SpecStats greedy_spec(ForwardT& f, const std::vector<int>& prompt, int n, int K,
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: proto-fwd-test <model.gguf> [prompt] [decode_steps]\n");
+        std::fprintf(stderr, "Usage: aerinfer-fwd-test <model.gguf> [prompt] [decode_steps]\n");
         return 1;
     }
     try {

@@ -1,4 +1,4 @@
-// apps/serve.cpp — proto-serve entry point.
+// apps/serve.cpp — aerinfer-serve entry point.
 #include "proto/common.h"
 #include "proto/runtime/engine.h"
 #include "proto/runtime/kv_cache.h"

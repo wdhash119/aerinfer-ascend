@@ -16,7 +16,7 @@
 
 #ifndef PROTO_HAS_ASCEND
 int main() {
-    std::printf("proto-ops-test: built without PROTO_HAS_ASCEND, skipping.\n");
+    std::printf("aerinfer-ops-test: built without PROTO_HAS_ASCEND, skipping.\n");
     return 0;
 }
 #else
@@ -1867,10 +1867,10 @@ int main() {
     tp.shutdown();
     aclFinalize();
     if (!all_ok) {
-        std::fprintf(stderr, "proto-ops-test: FAILED\n");
+        std::fprintf(stderr, "aerinfer-ops-test: FAILED\n");
         return 1;
     }
-    std::printf("proto-ops-test: ALL OK\n");
+    std::printf("aerinfer-ops-test: ALL OK\n");
     return 0;
 }
 

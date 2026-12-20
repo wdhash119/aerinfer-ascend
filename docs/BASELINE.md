@@ -1,4 +1,4 @@
-# Baseline record — ascendllm
+# Baseline record — aerinfer-ascend
 
 ## Phase 8 当前生产状态（2026-12-20，最终基线）
 
@@ -58,7 +58,7 @@ cmake --build /root/llm/src/ascendllm/build_verify -j8
 ## 基本信息（2026-12-18 历史）
 
 - 日期：2026-12-18
-- 引擎：ascendllm（2026-12-18 由 prototype-ascend310p 重命名；本地 `D:\workspace\ascend\ascendllm`，远端 `/root/llm/src/ascendllm`）
+- 引擎：aerinfer-ascend（2026-12-21 由 ascendllm 重命名，2026-12-18 由 prototype-ascend310p 重命名；本地 `D:\workspace\ascend\aerinfer-ascend`，远端 `/root/llm/src/aerinfer-ascend`）
 - 模型与量化：Qwen4-35B-A3B，`Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf`（双分片，912 tensors，混合量化）
 - 平台：aarch64 openEuler，96 核 CPU，2× Ascend 310P3（npu-smi 显示每卡 HBM 约 44 GB），CANN 9.0.1，OpenMP 16 线程
 - 运行参数：chunk 不分块（一次 forward 整条 prompt）；无投机（MTP 未用）；增量解码（QSA KV + GDN state + PLE conv 历史）；greedy 采样

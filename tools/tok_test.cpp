@@ -11,7 +11,7 @@ using namespace proto;
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: proto-tok-test <model.gguf> < input-text\n");
+        std::fprintf(stderr, "Usage: aerinfer-tok-test <model.gguf> < input-text\n");
         return 1;
     }
     artifact::GgufFile f;

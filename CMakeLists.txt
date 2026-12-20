@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ascendllm CXX)
+project(aerinfer-ascend CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,55 +64,55 @@ include_directories(
 file(GLOB_RECURSE PROTO_SOURCES src/*.cpp)
 
 # Shared core static library (compiled once, linked by all full-engine binaries)
-add_library(proto_core STATIC ${PROTO_SOURCES})
+add_library(aerinfer_core STATIC ${PROTO_SOURCES})
 if(ACL_LIB AND ACL_INCLUDE)
-  target_link_libraries(proto_core PUBLIC ${ASCEND_LINK_LIBS} pthread)
-  target_compile_definitions(proto_core PUBLIC ${ASCEND_COMPILE_DEFS})
+  target_link_libraries(aerinfer_core PUBLIC ${ASCEND_LINK_LIBS} pthread)
+  target_compile_definitions(aerinfer_core PUBLIC ${ASCEND_COMPILE_DEFS})
 else()
-  target_link_libraries(proto_core PUBLIC pthread)
+  target_link_libraries(aerinfer_core PUBLIC pthread)
 endif()
 if(OpenMP_CXX_FOUND)
-  target_link_libraries(proto_core PUBLIC OpenMP::OpenMP_CXX)
+  target_link_libraries(aerinfer_core PUBLIC OpenMP::OpenMP_CXX)
 endif()
 
-add_executable(proto-serve apps/serve.cpp)
-target_link_libraries(proto-serve PRIVATE proto_core)
-target_compile_definitions(proto-serve PRIVATE PROTO_VERSION="0.1.0")
+add_executable(aerinfer-serve apps/serve.cpp)
+target_link_libraries(aerinfer-serve PRIVATE aerinfer_core)
+target_compile_definitions(aerinfer-serve PRIVATE PROTO_VERSION="0.1.0")
 
 # gguf dump / inspect tool
-add_executable(proto-gguf tools/gguf_dump.cpp src/artifact/gguf.cpp src/artifact/quants.cpp src/json.cpp)
-target_link_libraries(proto-gguf PRIVATE pthread)
+add_executable(aerinfer-gguf tools/gguf_dump.cpp src/artifact/gguf.cpp src/artifact/quants.cpp src/json.cpp)
+target_link_libraries(aerinfer-gguf PRIVATE pthread)
 
 # standalone forward smoke test
-add_executable(proto-fwd-test tools/fwd_test.cpp)
-target_link_libraries(proto-fwd-test PRIVATE proto_core)
+add_executable(aerinfer-fwd-test tools/fwd_test.cpp)
+target_link_libraries(aerinfer-fwd-test PRIVATE aerinfer_core)
 
 # Ascend ACL kernel smoke test (matmul / rmsnorm on NPU vs CPU reference)
-add_executable(proto-acl-test tools/acl_test.cpp)
-target_link_libraries(proto-acl-test PRIVATE proto_core)
+add_executable(aerinfer-acl-test tools/acl_test.cpp)
+target_link_libraries(aerinfer-acl-test PRIVATE aerinfer_core)
 
 # Ascend small-shape micro-benchmark (matmul_f16_a latency, upload_f16 bandwidth)
-add_executable(proto-acl-bench tools/acl_bench.cpp)
-target_link_libraries(proto-acl-bench PRIVATE proto_core)
+add_executable(aerinfer-acl-bench tools/acl_bench.cpp)
+target_link_libraries(aerinfer-acl-bench PRIVATE aerinfer_core)
 
 # tokenizer check tool
-add_executable(proto-tok-test tools/tok_test.cpp src/runtime/tokenizer.cpp
+add_executable(aerinfer-tok-test tools/tok_test.cpp src/runtime/tokenizer.cpp
   src/artifact/gguf.cpp src/artifact/quants.cpp src/json.cpp src/tensor.cpp)
-target_link_libraries(proto-tok-test PRIVATE pthread)
+target_link_libraries(aerinfer-tok-test PRIVATE pthread)
 
 # fixed-workload baseline benchmark (prompt prefill + greedy decode, median of runs)
-add_executable(proto-bench tools/bench.cpp)
-target_link_libraries(proto-bench PRIVATE proto_core)
+add_executable(aerinfer-bench tools/bench.cpp)
+target_link_libraries(aerinfer-bench PRIVATE aerinfer_core)
 
 # tensor inspect tool (per-tensor type/shape/stats)
-add_executable(proto-check-tensor tools/check_tensor.cpp
+add_executable(aerinfer-check-tensor tools/check_tensor.cpp
   src/artifact/gguf.cpp src/artifact/quants.cpp src/json.cpp src/tensor.cpp)
-target_link_libraries(proto-check-tensor PRIVATE pthread)
+target_link_libraries(aerinfer-check-tensor PRIVATE pthread)
 
 # Ascend CANN 9.3 pure-device ops / HCCL / ACLGraph unit test
-add_executable(proto-ops-test tools/ascend_ops_test.cpp)
-target_link_libraries(proto-ops-test PRIVATE proto_core)
+add_executable(aerinfer-ops-test tools/ascend_ops_test.cpp)
+target_link_libraries(aerinfer-ops-test PRIVATE aerinfer_core)
 
 # Engine feature unit tests (output parser, chat template, sampling, KV codecs)
-add_executable(proto-feat-test tools/engine_feat_test.cpp)
-target_link_libraries(proto-feat-test PRIVATE proto_core)
+add_executable(aerinfer-feat-test tools/engine_feat_test.cpp)
+target_link_libraries(aerinfer-feat-test PRIVATE aerinfer_core)

@@ -301,7 +301,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") {
-            std::printf("Usage: proto-acl-bench [--iters N] [--det N] [--shape MxKxN] [--layout]\n");
+            std::printf("Usage: aerinfer-acl-bench [--iters N] [--det N] [--shape MxKxN] [--layout]\n");
             return 0;
         }
     }

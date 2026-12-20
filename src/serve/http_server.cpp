@@ -637,7 +637,7 @@ void HttpServer::run() {
         Json m = Json::object();
         m["id"] = opts_.model_name;
         m["object"] = "model";
-        m["owned_by"] = "ascendllm";
+        m["owned_by"] = "aerinfer-ascend";
         m["max_model_len"] = engine_.options().max_seq_len;
         m["kv_dtype"] = engine_.active_kv_dtype();
         m["spec_k"] = engine_.options().spec_tokens;
@@ -1684,7 +1684,7 @@ void HttpServer::handle_models(std::string& response) {
     Json m = Json::object();
     m["id"] = opts_.model_name;
     m["object"] = "model";
-    m["owned_by"] = "ascendllm";
+    m["owned_by"] = "aerinfer-ascend";
     m["max_model_len"] = engine_.options().max_seq_len;
     m["kv_dtype"] = engine_.active_kv_dtype();
     m["spec_k"] = engine_.options().spec_tokens;

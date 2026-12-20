@@ -1,4 +1,4 @@
-# ascendllm architecture
+# aerinfer-ascend architecture
 
 ## Phase 8 当前实现（2026-12-20）
 
@@ -96,7 +96,7 @@ src/models/      qwen4.cpp        — config + tensor lookup
 src/runtime/     engine.cpp (prompt → decode loop), sampling.cpp, tokenizer.cpp,
                  chat_template.cpp, kv_cache.cpp
 src/serve/       http_server.cpp  — OpenAI /v1/chat/completions + Anthropic /v1/messages
-apps/serve.cpp   proto-serve
+apps/serve.cpp   aerinfer-serve
 tools/           fwd_test.cpp (proto-fwd-test), bench.cpp (proto-bench),
                  acl_test.cpp (proto-acl-test), acl_bench.cpp (proto-acl-bench),
                  gguf_dump.cpp (proto-gguf), tok_test.cpp, check_tensor.cpp
