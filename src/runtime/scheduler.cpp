@@ -128,6 +128,9 @@ struct Scheduler::Impl {
         int spec_draft = -1;              // last draft0 token (diagnostics)
         int spec_drafts[8] = {-1, -1, -1, -1, -1, -1, -1, -1};  // K-step drafts (Phase 13)
         int spec_draft_row = -1;          // row in Phase-8c batched draft outputs
+        std::chrono::steady_clock::time_point t_admit{}, t_first_tok{};
+        bool has_first_tok = false;
+        int64_t spec_drafted = 0, spec_accepted = 0;
     };
 
     models::DeviceQwen4Executor& ex;
@@ -160,6 +163,9 @@ struct Scheduler::Impl {
     int multi_spec_k5_max_g_ = 0;  // Phase 13: max G_total using K=5 (PROTO_MULTI_SPEC_K5_MAX_G)
     bool mtp_chain_ = true;        // Phase 12B: chained D2D MTP draft (PROTO_MTP_CHAIN=0|1)
     bool trace = false;      // PROTO_SCHED_TRACE=1
+    bool status_log_ = true; // PROTO_SCHED_LOG=0 to disable
+    std::chrono::steady_clock::time_point last_status_t_{};
+    int64_t status_decode_toks_ = 0, status_drafted_ = 0, status_accepted_ = 0;
     int prefill_cursor = 0;  // round-robin cursor over slots for prefill chunks
 
     std::vector<int> free_slots;  // ascending: smallest slot id reused first
@@ -300,6 +306,8 @@ struct Scheduler::Impl {
             dummy_cap_ = cap_pos;
         }
         trace = env_is_one("PROTO_SCHED_TRACE");
+        if (const char* sl = std::getenv("PROTO_SCHED_LOG")) status_log_ = (std::atoi(sl) != 0);
+        last_status_t_ = std::chrono::steady_clock::now();
 
         // Reserve persistent buffers once (steady-state waves never allocate).
         prefill_toks_.reserve(256);
@@ -547,6 +555,7 @@ struct Scheduler::Impl {
 
         // 4) Deliver finished requests and recycle their slots.
         reap_finished();
+        maybe_log_status();
     }
 
     // Clears one slot's main-model state (GDN/conv/PLE/host seq) and its MTP
@@ -597,6 +606,8 @@ struct Scheduler::Impl {
                 continue;
             }
             r->slot = slot;
+            r->t_admit = std::chrono::steady_clock::now();
+            r->has_first_tok = false; r->spec_drafted = 0; r->spec_accepted = 0;
             r->prefill_done = 0;
             r->prefill_finished = false;
             r->feed_token = -1;
@@ -622,6 +633,11 @@ struct Scheduler::Impl {
             }
             // Clears stale state from a previous request or from dummy padding.
             reset_slot_device(slot);
+            if (status_log_) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf), "sched: admit req=%llu slot=%d prompt=%d max_new=%d temp=%.2f spec=%d active=%zu", (unsigned long long)r->id, slot, r->prompt_len, r->params.max_tokens, r->params.temperature, r->spec_eligible ? 1 : 0, active.size() + 1);
+                LOG_INFO(buf);
+            }
             if (trace) {
                 LOG_INFO("sched trace: admit req=" + std::to_string(r->id) + " slot=" +
                          std::to_string(slot) + " prompt_len=" + std::to_string(r->prompt_len) +
@@ -682,6 +698,7 @@ struct Scheduler::Impl {
     // Applies one generated token with the engine's stop/length semantics.
     // Returns true when the request finishes.
     bool handle_token(Req& r, int tok_id) {
+        if (!r.has_first_tok) { r.has_first_tok = true; r.t_first_tok = std::chrono::steady_clock::now(); } else ++status_decode_toks_;
         r.generated.push_back(tok_id);
         bool stop = false;
         if (!r.params.ignore_eos) {
@@ -769,6 +786,11 @@ struct Scheduler::Impl {
 
     void finish_prefill_req(Req& r, std::vector<float>&& last_logits) {
         r.prefill_finished = true;
+        if (status_log_) {
+            double ms = ms_since(r.t_admit), tps = ms > 0 ? r.prompt_len * 1e3 / ms : 0;
+            char b[200]; std::snprintf(b, 200, "sched: prefill req=%llu slot=%d toks=%d %.1fms (%.1f tok/s)", (unsigned long long)r.id, r.slot, r.prompt_len, ms, tps);
+            LOG_INFO(b);
+        }
         if (r.should_abort && r.should_abort()) {
             mark_abort(r);
             release_prompt_multi(r);
@@ -1523,6 +1545,8 @@ struct Scheduler::Impl {
             wave_acc_[static_cast<size_t>(g)] = acc;
             wave_corr_[static_cast<size_t>(g)] = correction;
             wave_keep_[static_cast<size_t>(g)] = acc + 1;
+            r.spec_drafted += steps - 1; r.spec_accepted += acc;
+            status_drafted_ += steps - 1; status_accepted_ += acc;
             bool stop = false;
             for (int k = 0; k < acc && !stop; ++k) stop = spec_commit_token(r, r.spec_drafts[k]);
             if (!stop) stop = spec_commit_token(r, correction);
@@ -1679,12 +1703,29 @@ struct Scheduler::Impl {
         }
     }
 
+    void maybe_log_status() {
+        if (!status_log_) return;
+        auto now = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(now - last_status_t_).count();
+        if (ms < 1000.0) return;
+        last_status_t_ = now;
+        if (active.empty()) { status_decode_toks_ = status_drafted_ = status_accepted_ = 0; return; }
+        int np = 0, nd = 0; for (auto& rp : active) if (!rp->finished) (!rp->prefill_finished ? ++np : ++nd);
+        char b[220]; std::snprintf(b, 220, "sched: status active=%zu prefill=%d decode=%d | %.1f tok/s (tpot=%.1fms) | mtp_acc=%.1f%%", active.size(), np, nd, status_decode_toks_*1e3/ms, status_decode_toks_?ms/status_decode_toks_:0, status_drafted_?100.0*status_accepted_/status_drafted_:0);
+        LOG_INFO(b); status_decode_toks_ = status_drafted_ = status_accepted_ = 0;
+    }
     void reap_finished() {
         for (auto it = active.begin(); it != active.end();) {
             Req& r = **it;
-            if (!r.finished) {
-                ++it;
-                continue;
+            if (!r.finished) { ++it; continue; }
+            if (status_log_) {
+                auto now = std::chrono::steady_clock::now();
+                int g = std::max(0, (int)r.generated.size() - r.prompt_len);
+                double tot = std::chrono::duration<double, std::milli>(now - r.t_admit).count();
+                double ttft = r.has_first_tok ? std::chrono::duration<double, std::milli>(r.t_first_tok - r.t_admit).count() : tot;
+                double dec = std::max(0.0, tot - ttft);
+                char b[256]; std::snprintf(b, 256, "sched: done req=%llu slot=%d reason=%s p=%d g=%d ttft=%.0fms tpot=%.1fms dec=%.1f tok/s tot=%.0fms mtp=%.1f%%", (unsigned long long)r.id, r.slot, r.finish_reason.c_str(), r.prompt_len, g, ttft, g>1?dec/(g-1):0, (g>1&&dec>0)?(g-1)*1e3/dec:0, tot, r.spec_drafted?100.0*r.spec_accepted/r.spec_drafted:0);
+                LOG_INFO(b);
             }
             release_prompt_multi(r);
             try {
