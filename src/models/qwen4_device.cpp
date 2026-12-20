@@ -6492,15 +6492,6 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
                                 embed_host.data() + static_cast<size_t>(rr) * static_cast<size_t>(W));
             fill_rope_host(pos, rope_host.data() + static_cast<size_t>(rr) *
                                         static_cast<size_t>(hd2));
-            const int upto = (pos < Sm_eff) ? pos : Sm_eff - 1;
-            float* mask_dst = attn_mask_host.data() +
-                              static_cast<size_t>(rr) * static_cast<size_t>(G_q) *
-                                  static_cast<size_t>(Sm_eff);
-            for (int gq = 0; gq < G_q; ++gq) {
-                float* row = mask_dst + static_cast<size_t>(gq) * static_cast<size_t>(Sm_eff);
-                for (int sp = 0; sp <= upto; ++sp) row[sp] = 0.0f;
-                for (int sp = upto + 1; sp < Sm_eff; ++sp) row[sp] = neg;
-            }
             for (int h = 0; h < nkv_local; ++h) {
                 int32_t* idx = kv_idx_host.data() +
                                static_cast<size_t>(rr) * static_cast<size_t>(nkv_local) * 3u +
@@ -6521,6 +6512,26 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
             const int step_idx = t * G + g;
             gconv_idx_host[static_cast<size_t>(step_idx)] = slot;
             gdn_sidx_host[static_cast<size_t>(step_idx)] = slot;
+        }
+    }
+    // Parallel causal attention mask fill: build gq=0 once via memset/fill_n,
+    // then memcpy to gq=1..G_q-1 (all query heads share the same causal mask).
+    const int R_mask = G * steps;
+    #pragma omp parallel for schedule(static) if(R_mask >= 8 && Sm_eff >= 256)
+    for (int rr = 0; rr < R_mask; ++rr) {
+        const int pos = positions[static_cast<size_t>(rr)];
+        const int upto = (pos < Sm_eff) ? pos : Sm_eff - 1;
+        float* mask_dst = attn_mask_host.data() +
+                          static_cast<size_t>(rr) * static_cast<size_t>(G_q) *
+                              static_cast<size_t>(Sm_eff);
+        const size_t n_valid = static_cast<size_t>(upto + 1);
+        const size_t n_masked = static_cast<size_t>(Sm_eff - (upto + 1));
+        std::memset(mask_dst, 0, n_valid * sizeof(float));
+        if (n_masked > 0) std::fill_n(mask_dst + n_valid, n_masked, neg);
+        const size_t row_bytes = static_cast<size_t>(Sm_eff) * sizeof(float);
+        for (int gq = 1; gq < G_q; ++gq) {
+            std::memcpy(mask_dst + static_cast<size_t>(gq) * static_cast<size_t>(Sm_eff),
+                        mask_dst, row_bytes);
         }
     }
     // Phase 15B: chunk-major slot index rows for multi-token GDN prefill.
