@@ -69,7 +69,9 @@ public:
     // aborted). Safe to call concurrently from multiple threads.
     GenerateResult run(std::vector<int> prompt_ids, const SamplingParams& params,
                        const std::function<void(const std::string&)>& on_token,
-                       const std::function<bool()>& should_abort);
+                       const std::function<bool()>& should_abort,
+                       std::vector<int> embed_override_positions = {},
+                       std::vector<float> embed_override_data = {});
 
     // Number of independent device slots available for concurrent requests.
     int slot_capacity() const;

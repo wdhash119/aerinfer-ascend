@@ -4,6 +4,7 @@
 #include "proto/models/qwen4.h"
 #include "proto/models/qwen4_forward.h"
 #include "proto/models/qwen4_device.h"
+#include "proto/models/qwen4_vision.h"
 #include "proto/runtime/tokenizer.h"
 #include "proto/runtime/sampling.h"
 #include "proto/runtime/chat_template.h"
@@ -49,6 +50,11 @@ struct EngineOptions {
     // Device tuning overrides (-1 = use env/default).
     int tp = -1;
     int aclgraph = -1;
+    // Multimodal vision encoder (Plan A: cpu, Plan B: ascend, auto, none).
+    std::string vision_model_path;
+    std::string vision_device = "cpu";  // "cpu" | "ascend" | "auto" | "none"
+    int vision_device_id = 0;
+    int64_t vision_max_pixels = 1048576;
 };
 
 // Drives the MTP draft block and the main-model speculative verification round,
@@ -222,11 +228,14 @@ public:
     int active_slots() const;
     int active_world_size() const;
     std::string active_kv_dtype() const;
+    bool vision_enabled() const { return vision_ != nullptr; }
+    std::string active_vision_backend() const;
 
 private:
     EngineOptions opts_;
     models::Qwen4Weights weights_;
     std::unique_ptr<device::Backend> backend_;
+    std::unique_ptr<models::Qwen4VisionEncoder> vision_;
     // Phase 2 device engine (PROTO_ENGINE=device, --device ascend): one shared
     // pure-device executor whose weights are uploaded once. Phase 6B: requests
     // go through the continuous-batching Scheduler; PROTO_SCHED=0 falls back to

@@ -196,6 +196,17 @@ Engine::Engine(const EngineOptions& opts)
                  (scheduler_ ? " (continuous-batching)" : " (serialized)") +
                  " spec_k=" + std::to_string(opts_.spec_tokens) +
                  " sched=" + std::to_string(scheduler_ ? 1 : 0));
+        if (!opts_.vision_model_path.empty()) {
+            const auto vb = models::parse_vision_backend(opts_.vision_device);
+            if (vb != models::VisionBackend::None) {
+                models::VisionOptions vopts;
+                vopts.model_path = opts_.vision_model_path;
+                vopts.backend = vb;
+                vopts.device_id = opts_.vision_device_id;
+                vopts.max_pixels = opts_.vision_max_pixels;
+                vision_ = std::make_unique<models::Qwen4VisionEncoder>(vopts);
+            }
+        }
         return;
     }
 
@@ -237,6 +248,17 @@ Engine::Engine(const EngineOptions& opts)
 
     LOG_INFO("engine ready: model=" + opts_.model_path + " device=" + backend_->name() +
              " slots=" + std::to_string(nslots));
+    if (!opts_.vision_model_path.empty()) {
+        const auto vb = models::parse_vision_backend(opts_.vision_device);
+        if (vb != models::VisionBackend::None) {
+            models::VisionOptions vopts;
+            vopts.model_path = opts_.vision_model_path;
+            vopts.backend = vb;
+            vopts.device_id = opts_.vision_device_id;
+            vopts.max_pixels = opts_.vision_max_pixels;
+            vision_ = std::make_unique<models::Qwen4VisionEncoder>(vopts);
+        }
+    }
 }
 
 Engine::~Engine() {
@@ -288,7 +310,61 @@ uint32_t Engine::next_request_seed(const SamplingParams& params) {
 GenerateResult Engine::generate(const GenerateRequest& req) {
     // Render chat template + tokenize before taking a slot (read-only tokenizer).
     std::string prompt = render_qwen4_chat_ex(req.messages, req.chat_opts, true, req.system_prompt);
-    auto ids = tokenizer_.encode(prompt, true);
+
+    std::vector<std::string> all_images;
+    for (const auto& m : req.messages) {
+        for (const auto& img : m.images) all_images.push_back(img);
+    }
+
+    std::vector<int> ids;
+    std::vector<int> embed_ov_pos;
+    std::vector<float> embed_ov_data;
+
+    if (!all_images.empty() && vision_) {
+        const auto& vc = vision_->config();
+        const int H = static_cast<int>(weights_.config().hidden_size);
+        const std::string marker = "<|image_pad|>";
+        size_t pos_str = 0;
+        size_t img_idx = 0;
+        bool first_seg = true;
+        while (pos_str <= prompt.size()) {
+            size_t found = (img_idx < all_images.size()) ? prompt.find(marker, pos_str)
+                                                         : std::string::npos;
+            std::string seg = (found == std::string::npos) ? prompt.substr(pos_str)
+                                                           : prompt.substr(pos_str, found - pos_str);
+            if (!seg.empty() || first_seg) {
+                auto seg_ids = tokenizer_.encode(seg, first_seg);
+                ids.insert(ids.end(), seg_ids.begin(), seg_ids.end());
+            }
+            first_seg = false;
+            if (found == std::string::npos) break;
+
+            models::VisionOutput vo = vision_->encode_image_source(all_images[img_idx]);
+            char vbuf[160];
+            std::snprintf(vbuf, sizeof(vbuf),
+                          "vision: encoded img#%zu (%s) grid=%dx%d tokens=%d prep=%.1fms enc=%.1fms",
+                          img_idx, models::vision_backend_name(vision_->active_backend()),
+                          vo.grid_h, vo.grid_w, vo.num_tokens, vo.preprocess_ms, vo.encode_ms);
+            LOG_INFO(vbuf);
+
+            ids.push_back(vc.vision_start_token_id);
+            const int base_pos = static_cast<int>(ids.size());
+            for (int t = 0; t < vo.num_tokens; ++t) {
+                ids.push_back(vc.image_token_id);
+                embed_ov_pos.push_back(base_pos + t);
+            }
+            ids.push_back(vc.vision_end_token_id);
+            if (vo.embeds.size() == static_cast<size_t>(vo.num_tokens) * static_cast<size_t>(H)) {
+                embed_ov_data.insert(embed_ov_data.end(), vo.embeds.begin(), vo.embeds.end());
+            } else {
+                throw std::runtime_error("vision: output hidden size mismatch with LLM");
+            }
+            pos_str = found + marker.size();
+            ++img_idx;
+        }
+    } else {
+        ids = tokenizer_.encode(prompt, true);
+    }
 
     // Apply sampling params
     SamplingParams params = req.sampling;
@@ -308,9 +384,15 @@ GenerateResult Engine::generate(const GenerateRequest& req) {
 
     if (device_exec_) {
         if (scheduler_) {
-            return scheduler_->run(std::move(ids), params, req.on_token, req.should_abort);
+            return scheduler_->run(std::move(ids), params, req.on_token, req.should_abort,
+                                   std::move(embed_ov_pos), std::move(embed_ov_data));
         }
         std::lock_guard<std::mutex> lk(device_mu_);
+        if (!embed_ov_pos.empty()) {
+            device_exec_->set_slot_embed_overrides(0, embed_ov_pos, embed_ov_data);
+        } else {
+            device_exec_->clear_slot_embed_overrides(0);
+        }
         std::mt19937 rng(next_request_seed(params));
         Sampler sampler(rng);
         return run_loop_dev(*device_exec_, sampler, std::move(ids), params,
@@ -340,6 +422,11 @@ std::string Engine::active_kv_dtype() const {
         if (*e) return std::string(e);
     }
     return "fp16";
+}
+
+std::string Engine::active_vision_backend() const {
+    if (!vision_) return "none";
+    return models::vision_backend_name(vision_->active_backend());
 }
 
 GenerateResult Engine::complete(const std::string& prompt, const SamplingParams& params) {

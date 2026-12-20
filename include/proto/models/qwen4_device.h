@@ -428,6 +428,13 @@ public:
                                 std::vector<float>* multi_hidden_out,
                                 std::vector<int>& argmax_out);
 
+    // Multimodal embedding override: replaces the token embedding at each
+    // given sequence position `positions[i]` with `embeds_flat[i*H .. (i+1)*H)`
+    // (broadcast across all HC streams). Cleared automatically on slot_reset().
+    void set_slot_embed_overrides(int slot, const std::vector<int>& positions,
+                                  const std::vector<float>& embeds_flat);
+    void clear_slot_embed_overrides(int slot);
+
     // --- diagnostics -------------------------------------------------------
     const StageProfile& last_profile() const;
 

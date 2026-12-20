@@ -26,6 +26,7 @@ struct ChatMessage {
     std::vector<ToolCall> tool_calls;
     std::string name;
     std::string tool_call_id;
+    std::vector<std::string> images;  // data:image/...;base64,... or local file paths
 };
 
 struct ChatOptions {

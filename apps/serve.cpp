@@ -44,6 +44,12 @@ void usage(const char* argv0) {
         "  --repeat-penalty <f>   default repeat_penalty (default 1.0)\n"
         "  --enable-thinking <0|1> default Qwen4 <think> mode (default 1)\n"
         "  --reasoning-effort <s> off | low | high | xhigh (default high)\n"
+        "\n"
+        "Vision (Multimodal):\n"
+        "  --mmproj <path>        vision weights file qwen4-vision-f16.bin (alias --vision-model)\n"
+        "  --vision-device <name> cpu | ascend | auto | none (default cpu)\n"
+        "  --vision-device-id <n> Ascend device id for --vision-device ascend (default 0)\n"
+        "  --vision-max-pixels <n> max resized image pixels (default 1048576)\n"
         "  --help                 show this help\n";
 }
 
@@ -65,6 +71,10 @@ int main(int argc, char** argv) {
     std::string api_key;
     bool cors = true;
     int log_level = 1;
+    std::string vision_model_path;
+    std::string vision_device = "cpu";
+    int vision_device_id = 0;
+    int64_t vision_max_pixels = 1048576;
 
     serve::ServerOptions sopts;
 
@@ -99,6 +109,10 @@ int main(int argc, char** argv) {
         else if (arg == "--repeat-penalty") sopts.default_repeat_penalty = std::stof(next("--repeat-penalty"));
         else if (arg == "--enable-thinking") sopts.default_enable_thinking = (std::atoi(next("--enable-thinking").c_str()) != 0);
         else if (arg == "--reasoning-effort") sopts.default_reasoning_effort = next("--reasoning-effort");
+        else if (arg == "--mmproj" || arg == "--vision-model") vision_model_path = next(arg.c_str());
+        else if (arg == "--vision-device") vision_device = next("--vision-device");
+        else if (arg == "--vision-device-id") vision_device_id = std::atoi(next("--vision-device-id").c_str());
+        else if (arg == "--vision-max-pixels") vision_max_pixels = std::atoll(next("--vision-max-pixels").c_str());
         else if (arg == "--log-level") log_level = std::atoi(next("--log-level").c_str());
         else if (arg == "--help" || arg == "-h") { usage(argv[0]); return 0; }
         else {
@@ -142,6 +156,10 @@ int main(int argc, char** argv) {
             opts.spec_explicit = true;
         }
         opts.slots = slots;
+        opts.vision_model_path = vision_model_path;
+        opts.vision_device = vision_device;
+        opts.vision_device_id = vision_device_id;
+        opts.vision_max_pixels = vision_max_pixels;
 
         runtime::Engine engine(opts);
 

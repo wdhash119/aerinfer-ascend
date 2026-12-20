@@ -116,3 +116,7 @@ target_link_libraries(aerinfer-ops-test PRIVATE aerinfer_core)
 # Engine feature unit tests (output parser, chat template, sampling, KV codecs)
 add_executable(aerinfer-feat-test tools/engine_feat_test.cpp)
 target_link_libraries(aerinfer-feat-test PRIVATE aerinfer_core)
+
+# Qwen4 vision encoder smoke / CPU vs Ascend parity test
+add_executable(aerinfer-vision-test tools/vision_test.cpp)
+target_link_libraries(aerinfer-vision-test PRIVATE aerinfer_core)

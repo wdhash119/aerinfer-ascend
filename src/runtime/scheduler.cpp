@@ -96,6 +96,8 @@ struct Scheduler::Impl {
     struct Req {
         uint64_t id = 0;
         std::vector<int> prompt_ids;
+        std::vector<int> embed_override_positions;
+        std::vector<float> embed_override_data;
         SamplingParams params;
         std::function<void(const std::string&)> on_token;
         std::function<bool()> should_abort;
@@ -441,9 +443,13 @@ struct Scheduler::Impl {
 
     GenerateResult run(std::vector<int> prompt_ids, const SamplingParams& params,
                        const std::function<void(const std::string&)>& on_token,
-                       const std::function<bool()>& should_abort) {
+                       const std::function<bool()>& should_abort,
+                       std::vector<int> embed_override_positions = {},
+                       std::vector<float> embed_override_data = {}) {
         auto r = std::make_shared<Req>();
         r->prompt_ids = std::move(prompt_ids);
+        r->embed_override_positions = std::move(embed_override_positions);
+        r->embed_override_data = std::move(embed_override_data);
         r->prompt_len = static_cast<int>(r->prompt_ids.size());
         r->params = params;
         r->on_token = on_token;
@@ -633,6 +639,10 @@ struct Scheduler::Impl {
             }
             // Clears stale state from a previous request or from dummy padding.
             reset_slot_device(slot);
+            if (!r->embed_override_positions.empty()) {
+                ex.set_slot_embed_overrides(slot, r->embed_override_positions,
+                                            r->embed_override_data);
+            }
             if (status_log_) {
                 char buf[256];
                 std::snprintf(buf, sizeof(buf), "sched: admit req=%llu slot=%d prompt=%d max_new=%d temp=%.2f spec=%d active=%zu", (unsigned long long)r->id, slot, r->prompt_len, r->params.max_tokens, r->params.temperature, r->spec_eligible ? 1 : 0, active.size() + 1);
@@ -1787,8 +1797,11 @@ Scheduler::~Scheduler() {
 
 GenerateResult Scheduler::run(std::vector<int> prompt_ids, const SamplingParams& params,
                               const std::function<void(const std::string&)>& on_token,
-                              const std::function<bool()>& should_abort) {
-    return impl_->run(std::move(prompt_ids), params, on_token, should_abort);
+                              const std::function<bool()>& should_abort,
+                              std::vector<int> embed_override_positions,
+                              std::vector<float> embed_override_data) {
+    return impl_->run(std::move(prompt_ids), params, on_token, should_abort,
+                      std::move(embed_override_positions), std::move(embed_override_data));
 }
 
 int Scheduler::slot_capacity() const { return impl_->nslots; }

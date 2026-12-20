@@ -679,6 +679,10 @@ struct DeviceQwen4Executor::Impl {
     // Phase 6: per-slot host sequence bookkeeping (slot 0 is the legacy seq).
     std::vector<int> slot_seq_len;
     std::vector<std::vector<int>> slot_seq_ids;
+    // Multimodal embedding overrides per slot: flat [N * H] FP32 plus sorted
+    // position -> row index map (empty for text-only requests).
+    std::vector<std::vector<float>> slot_embed_ov_data;
+    std::vector<std::vector<std::pair<int, int>>> slot_embed_ov_map;
     std::vector<int32_t> gconv_idx_host, gdn_sidx_host;  // [kMaxBatch]
     std::vector<int32_t> gdn_sidx_chunk_host;            // [2 * kMaxBatch]
     // Phase 7 generic row-batch staging.
@@ -832,6 +836,8 @@ struct DeviceQwen4Executor::Impl {
             graph_active = aclgraph && moe_w4a8 && !profile && !debug_stats;
             slot_seq_len.assign(static_cast<size_t>(slots), 0);
             slot_seq_ids.assign(static_cast<size_t>(slots), {});
+            slot_embed_ov_data.assign(static_cast<size_t>(slots), {});
+            slot_embed_ov_map.assign(static_cast<size_t>(slots), {});
             gconv_idx_host.assign(static_cast<size_t>(kMaxBatch), 0);
             gdn_sidx_host.assign(static_cast<size_t>(kMaxBatch), 0);
             gdn_sidx_chunk_host.assign(static_cast<size_t>(2 * kMaxBatch), 0);
@@ -1247,6 +1253,7 @@ struct DeviceQwen4Executor::Impl {
     void fill_rope_host(int pos, uint16_t* dst);
     void fill_mask_kv_host(int pos, float* mask_dst, int32_t* kv_dst);
     void fill_embed_host(int token, uint16_t* dst);
+    void fill_embed_slot_pos(int slot, int pos, int token, uint16_t* dst);
     void fill_ple_host(int token, const std::vector<int>& hist, uint16_t* ple_dst);
     void prepare_batch_host(const std::vector<int>& ids, int pos0, int Tb, bool need_ple,
                             int Sm_eff);
@@ -4611,6 +4618,26 @@ void DeviceQwen4Executor::Impl::fill_embed_host(int token, uint16_t* dst) {
     }
 }
 
+void DeviceQwen4Executor::Impl::fill_embed_slot_pos(int slot, int pos, int token, uint16_t* dst) {
+    if (slot >= 0 && slot < static_cast<int>(slot_embed_ov_map.size())) {
+        const auto& mp = slot_embed_ov_map[static_cast<size_t>(slot)];
+        if (!mp.empty()) {
+            const auto& dat = slot_embed_ov_data[static_cast<size_t>(slot)];
+            for (const auto& kv : mp) {
+                if (kv.first == pos) {
+                    const float* vec = dat.data() + static_cast<size_t>(kv.second) * static_cast<size_t>(H);
+                    for (int d = 0; d < H; ++d) {
+                        const uint16_t h = f2h(vec[d]);
+                        for (int s = 0; s < S; ++s) dst[static_cast<size_t>(s) * H + d] = h;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    fill_embed_host(token, dst);
+}
+
 void DeviceQwen4Executor::Impl::fill_ple_host(int token, const std::vector<int>& hist,
                                               uint16_t* ple_dst) {
     const std::vector<uint64_t> rows = ngram_rows_one(ngram, cfg, token, hist);
@@ -4628,7 +4655,7 @@ void DeviceQwen4Executor::Impl::fill_ple_host(int token, const std::vector<int>&
 }
 
 void DeviceQwen4Executor::Impl::prepare_token_host(int token, int pos, bool need_ple) {
-    fill_embed_host(token, embed_host.data());
+    fill_embed_slot_pos(0, pos, token, embed_host.data());
     prepare_pos_host(pos);
     if (need_ple && ple_enabled) fill_ple_host(token, slot_seq_ids[0], ple_emb_host.data());
 }
@@ -4641,7 +4668,7 @@ void DeviceQwen4Executor::Impl::prepare_batch_host(const std::vector<int>& ids, 
     for (int t = 0; t < Tb; ++t) {
         const int token = ids[static_cast<size_t>(t)];
         const int pos = pos0 + t;
-        fill_embed_host(token, embed_host.data() + static_cast<size_t>(t) * static_cast<size_t>(W));
+        fill_embed_slot_pos(0, pos, token, embed_host.data() + static_cast<size_t>(t) * static_cast<size_t>(W));
         fill_rope_host(pos, rope_host.data() +
                                 static_cast<size_t>(t) * static_cast<size_t>(hd_q) *
                                     static_cast<size_t>(hd_q));
@@ -4886,6 +4913,8 @@ void DeviceQwen4Executor::Impl::reset_slot_state(int slot, bool reset_mtp) {
     }
     slot_seq_len[static_cast<size_t>(slot)] = 0;
     slot_seq_ids[static_cast<size_t>(slot)].clear();
+    slot_embed_ov_data[static_cast<size_t>(slot)].clear();
+    slot_embed_ov_map[static_cast<size_t>(slot)].clear();
 }
 
 void DeviceQwen4Executor::Impl::zero_and_reset() {
@@ -6459,8 +6488,8 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
             const int rr = g * steps + t;
             const int token = tokens[static_cast<size_t>(rr)];
             const int pos = positions[static_cast<size_t>(rr)];
-            fill_embed_host(token,
-                            embed_host.data() + static_cast<size_t>(rr) * static_cast<size_t>(W));
+            fill_embed_slot_pos(slot, pos, token,
+                                embed_host.data() + static_cast<size_t>(rr) * static_cast<size_t>(W));
             fill_rope_host(pos, rope_host.data() + static_cast<size_t>(rr) *
                                         static_cast<size_t>(hd2));
             const int upto = (pos < Sm_eff) ? pos : Sm_eff - 1;
@@ -8203,6 +8232,31 @@ void DeviceQwen4Executor::slot_reset(int slot) {
     im.reset_slot_state(slot, false);
 }
 
+void DeviceQwen4Executor::set_slot_embed_overrides(int slot, const std::vector<int>& positions,
+                                                   const std::vector<float>& embeds_flat) {
+    Impl& im = *impl_;
+    if (!im.ok_flag) throw std::runtime_error("DeviceQwen4Executor: not initialized");
+    if (slot < 0 || slot >= im.slots)
+        throw std::runtime_error("set_slot_embed_overrides: slot out of range");
+    if (embeds_flat.size() != positions.size() * static_cast<size_t>(im.H))
+        throw std::runtime_error("set_slot_embed_overrides: embeds_flat size mismatch");
+    im.slot_embed_ov_data[static_cast<size_t>(slot)] = embeds_flat;
+    auto& mp = im.slot_embed_ov_map[static_cast<size_t>(slot)];
+    mp.clear();
+    mp.reserve(positions.size());
+    for (size_t i = 0; i < positions.size(); ++i) {
+        mp.emplace_back(positions[i], static_cast<int>(i));
+    }
+}
+
+void DeviceQwen4Executor::clear_slot_embed_overrides(int slot) {
+    Impl& im = *impl_;
+    if (!im.ok_flag) return;
+    if (slot < 0 || slot >= im.slots) return;
+    im.slot_embed_ov_data[static_cast<size_t>(slot)].clear();
+    im.slot_embed_ov_map[static_cast<size_t>(slot)].clear();
+}
+
 std::vector<float> DeviceQwen4Executor::slot_forward_ex(int slot,
                                                         const std::vector<int>& token_ids,
                                                         int pos_offset, bool all_logits,
@@ -9855,6 +9909,11 @@ int DeviceQwen4Executor::slot_seq_len(int) const {
 void DeviceQwen4Executor::slot_reset(int) {
     throw std::runtime_error("DeviceQwen4Executor: built without PROTO_HAS_ASCEND");
 }
+void DeviceQwen4Executor::set_slot_embed_overrides(int, const std::vector<int>&,
+                                                   const std::vector<float>&) {
+    throw std::runtime_error("DeviceQwen4Executor: built without PROTO_HAS_ASCEND");
+}
+void DeviceQwen4Executor::clear_slot_embed_overrides(int) {}
 std::vector<float> DeviceQwen4Executor::slot_forward_ex(int, const std::vector<int>&, int, bool,
                                                         std::vector<float>*) {
     throw std::runtime_error("DeviceQwen4Executor: built without PROTO_HAS_ASCEND");

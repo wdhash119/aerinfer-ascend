@@ -132,6 +132,18 @@ std::vector<runtime::ChatMessage> parse_openai_messages(const Json& messages) {
                         std::string ptype = part.get_string("type");
                         if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
                             msg.content += part.get_string("text");
+                        } else if (ptype == "image_url" || ptype == "input_image") {
+                            std::string url;
+                            const Json* iu = part.find("image_url");
+                            if (iu) {
+                                if (iu->is_string()) url = iu->as_string();
+                                else if (iu->is_object()) url = iu->get_string("url");
+                            }
+                            if (url.empty()) url = part.get_string("url");
+                            if (!url.empty()) {
+                                msg.content += "<|image_pad|>";
+                                msg.images.push_back(std::move(url));
+                            }
                         }
                     }
                 }
@@ -194,6 +206,25 @@ std::vector<runtime::ChatMessage> parse_anthropic_messages(const Json& messages)
             std::string type = block.get_string("type");
             if (type == "text") {
                 msg.content += block.get_string("text");
+            } else if (type == "image") {
+                const Json* src = block.find("source");
+                if (src && src->is_object()) {
+                    std::string stype = src->get_string("type");
+                    if (stype == "base64") {
+                        std::string mt = src->get_string("media_type", "image/png");
+                        std::string data = src->get_string("data");
+                        if (!data.empty()) {
+                            msg.content += "<|image_pad|>";
+                            msg.images.push_back("data:" + mt + ";base64," + data);
+                        }
+                    } else if (stype == "url") {
+                        std::string url = src->get_string("url");
+                        if (!url.empty()) {
+                            msg.content += "<|image_pad|>";
+                            msg.images.push_back(std::move(url));
+                        }
+                    }
+                }
             } else if (type == "thinking") {
                 if (!msg.reasoning_content.empty()) msg.reasoning_content += "\n";
                 msg.reasoning_content += block.get_string("thinking");
