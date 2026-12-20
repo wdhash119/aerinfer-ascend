@@ -410,6 +410,15 @@ public:
                                 std::vector<float>& multi_out,
                                 std::vector<int>& argmax_out);
 
+    // Phase 12B: chained K-step MTP draft with device-to-device multi_hidden
+    // handoff across steps k=0..K-1 (zero intermediate multi/sample D2H/H2D
+    // round-trips; only final step's multi_out is copied D2H on rank 0 if
+    // last_multi_out != nullptr). drafts_out is step-major [K * G].
+    void mtp_draft_chain_argmax(const std::vector<int>& slots, const float* anchor_multi,
+                                const int* first_tokens, const int* first_cell_positions, int K,
+                                std::vector<int>& drafts_out,
+                                std::vector<float>* last_multi_out = nullptr);
+
     // Phase 9: single-slot T=2 verify with device topk(k=2) argmax fast path.
     // Same state/checkpoint semantics as forward_ex(ids, pos, true, multi, true)
     // for T==2, reusing the T=2 ACLGraph bucket and returning argmax_out [2]

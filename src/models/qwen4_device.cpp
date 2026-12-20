@@ -8556,6 +8556,355 @@ void DeviceQwen4Executor::mtp_cells_batch_argmax(
                                 &multi_out, nullptr, &argmax_out, /*need_outputs=*/true);
 }
 
+void DeviceQwen4Executor::mtp_draft_chain_argmax(
+    const std::vector<int>& slots, const float* anchor_multi, const int* first_tokens,
+    const int* first_cell_positions, int K, std::vector<int>& drafts_out,
+    std::vector<float>* last_multi_out) {
+    Impl& im = *impl_;
+    if (!im.ok_flag) throw std::runtime_error("DeviceQwen4Executor: not initialized");
+    if (!im.mtp_enabled || !im.moe_w4a8)
+        throw std::runtime_error("mtp_draft_chain_argmax: MTP unavailable (requires moe_w4a8)");
+    const int G = static_cast<int>(slots.size());
+    if (G <= 0 || G > kMaxSlots || G > im.slots)
+        throw std::runtime_error("mtp_draft_chain_argmax: bad group count");
+    if (K <= 0 || K > 8)
+        throw std::runtime_error("mtp_draft_chain_argmax: bad K");
+    if (!anchor_multi || !first_tokens || !first_cell_positions)
+        throw std::runtime_error("mtp_draft_chain_argmax: null input pointer");
+    int max_pos_last = 0;
+    for (int g = 0; g < G; ++g) {
+        const int s = slots[static_cast<size_t>(g)];
+        if (s < 0 || s >= im.slots)
+            throw std::runtime_error("mtp_draft_chain_argmax: slot out of range");
+        for (int c = 0; c < g; ++c) {
+            if (slots[static_cast<size_t>(c)] == s)
+                throw std::runtime_error("mtp_draft_chain_argmax: duplicate slot");
+        }
+        const int p0 = first_cell_positions[static_cast<size_t>(g)];
+        if (p0 < 0 || p0 + K - 1 >= im.max_seq)
+            throw std::runtime_error("mtp_draft_chain_argmax: position out of range");
+        if (p0 + K - 1 > max_pos_last) max_pos_last = p0 + K - 1;
+    }
+    const int Sm_graph =
+        (im.pair_kv_window > 0 && im.pair_kv_window < im.max_seq) ? im.pair_kv_window : im.max_seq;
+    const bool use_chain_graph = im.mtp_graph && im.graph_active &&
+                                 !im.argmax_dev_disabled.load() && (max_pos_last < Sm_graph);
+    drafts_out.resize(static_cast<size_t>(K) * static_cast<size_t>(G));
+    if (last_multi_out) {
+        last_multi_out->resize(static_cast<size_t>(G) * static_cast<size_t>(im.W));
+    }
+    if (!use_chain_graph) {
+        std::vector<float> tmp_sh, m_a, m_b;
+        std::vector<int> cur_toks(first_tokens, first_tokens + G);
+        std::vector<int> cur_pos(first_cell_positions, first_cell_positions + G);
+        std::vector<int> step_arg;
+        for (int k = 0; k < K; ++k) {
+            const float* in_m = (k == 0) ? anchor_multi : ((k % 2 == 1) ? m_a.data() : m_b.data());
+            std::vector<float>& out_m = (k % 2 == 0) ? m_a : m_b;
+            im.mtp_cells_batch_impl(slots, in_m, cur_toks.data(), cur_pos.data(), &tmp_sh, &out_m,
+                                    nullptr, &step_arg, /*need_outputs=*/true);
+            for (int g = 0; g < G; ++g) {
+                drafts_out[static_cast<size_t>(k) * static_cast<size_t>(G) +
+                           static_cast<size_t>(g)] = step_arg[static_cast<size_t>(g)];
+                cur_toks[static_cast<size_t>(g)] = step_arg[static_cast<size_t>(g)];
+                cur_pos[static_cast<size_t>(g)] += 1;
+            }
+        }
+        if (last_multi_out) {
+            const std::vector<float>& fin = ((K - 1) % 2 == 0) ? m_a : m_b;
+            std::memcpy(last_multi_out->data(), fin.data(),
+                        static_cast<size_t>(G) * static_cast<size_t>(im.W) * sizeof(float));
+        }
+        return;
+    }
+
+    // Fast path: graphM(G, Sm_graph) chained K times with pure D2D mtp_stack[0] -> mtp_multi_stage
+    // handoff, once-per-chain kv_gather_idx staging, incremental 1-col mask updates, and zero
+    // mtp_sample / intermediate mtp_stack D2H.
+    const int Sm_eff = Sm_graph;
+    const float neg = -1.0e9f;
+    const TensorView* emb = im.tensor_of("token_embd.weight");
+    if (im.tmp_row_f32.size() < static_cast<size_t>(im.H))
+        im.tmp_row_f32.resize(static_cast<size_t>(im.H));
+
+    // Step-invariant staging (kv_gather_idx, initial anchor_multi, initial mask, initial kv_idx).
+    if (Sm_eff < im.max_seq) {
+        for (int lkh = 0; lkh < im.nkv_local; ++lkh) {
+            for (int g = 0; g < G; ++g) {
+                const int32_t base = (lkh * im.slots + slots[static_cast<size_t>(g)]) * im.max_seq;
+                int32_t* dst = im.kv_gather_idx_win_host.data() +
+                               (static_cast<size_t>(lkh) * static_cast<size_t>(G) +
+                                static_cast<size_t>(g)) *
+                                   static_cast<size_t>(Sm_eff);
+                for (int sp = 0; sp < Sm_eff; ++sp) dst[sp] = base + sp;
+            }
+        }
+    } else {
+        for (int lkh = 0; lkh < im.nkv_local; ++lkh) {
+            for (int g = 0; g < G; ++g) {
+                im.kv_gather_idx_host[static_cast<size_t>(lkh) * static_cast<size_t>(G) +
+                                      static_cast<size_t>(g)] =
+                    lkh * im.slots + slots[static_cast<size_t>(g)];
+            }
+        }
+    }
+    for (int g = 0; g < G; ++g) {
+        const float* mrow = anchor_multi + static_cast<size_t>(g) * static_cast<size_t>(im.W);
+        uint16_t* mdst = im.mtp_multi_host.data() +
+                         static_cast<size_t>(g) * static_cast<size_t>(im.W);
+        for (int i = 0; i < im.W; ++i) mdst[i] = f2h(mrow[i]);
+        const int pos0 = first_cell_positions[static_cast<size_t>(g)];
+        const int upto = (pos0 < Sm_eff) ? pos0 : Sm_eff - 1;
+        float* mask_dst = im.attn_mask_host.data() +
+                          static_cast<size_t>(g) * static_cast<size_t>(im.G_q) *
+                              static_cast<size_t>(Sm_eff);
+        for (int gq = 0; gq < im.G_q; ++gq) {
+            float* row = mask_dst + static_cast<size_t>(gq) * static_cast<size_t>(Sm_eff);
+            for (int sp = 0; sp <= upto; ++sp) row[sp] = 0.0f;
+            for (int sp = upto + 1; sp < Sm_eff; ++sp) row[sp] = neg;
+        }
+        for (int h = 0; h < im.nkv_local; ++h) {
+            int32_t* idx = im.kv_idx_host.data() +
+                           static_cast<size_t>(g) * static_cast<size_t>(im.nkv_local) * 3u +
+                           static_cast<size_t>(h) * 3u;
+            idx[0] = h;
+            idx[1] = slots[static_cast<size_t>(g)];
+            idx[2] = pos0;
+        }
+    }
+    std::vector<int> step_argmax;
+    std::vector<const uint16_t*> tv(static_cast<size_t>(im.world));
+    std::vector<const int64_t*> ti(static_cast<size_t>(im.world));
+    std::vector<int> vl(static_cast<size_t>(im.world)), vo(static_cast<size_t>(im.world));
+    for (int r = 0; r < im.world; ++r) {
+        const RankState& rs = *im.ranks[r];
+        vl[static_cast<size_t>(r)] = rs.vocab_l;
+        vo[static_cast<size_t>(r)] = rs.vocab_off;
+        tv[static_cast<size_t>(r)] = rs.host_logits_topk_val.data();
+        ti[static_cast<size_t>(r)] = rs.host_logits_topk_idx.data();
+    }
+
+    auto stage_step_on_rank = [&](RankState& rs, int k, aclrtStream st) -> bool {
+        if (k == 0) {
+            const bool gather_ok =
+                (Sm_eff < im.max_seq)
+                    ? rs.kv_gather_idx_win_i32.copy_h2d_async(
+                          im.kv_gather_idx_win_host.data(),
+                          static_cast<size_t>(im.nkv_local) * static_cast<size_t>(G) *
+                              static_cast<size_t>(Sm_eff) * 4u,
+                          st)
+                    : rs.kv_gather_idx_i32.copy_h2d_async(
+                          im.kv_gather_idx_host.data(),
+                          static_cast<size_t>(im.nkv_local) * static_cast<size_t>(G) * 4u, st);
+            if (!gather_ok ||
+                !rs.mtp_multi_stage.copy_h2d_async(
+                    im.mtp_multi_host.data(),
+                    static_cast<size_t>(G) * static_cast<size_t>(im.W) * 2u, st)) {
+                im.fail(rs, "mtp chain init h2d");
+                return false;
+            }
+        } else {
+            const size_t mbytes = static_cast<size_t>(G) * static_cast<size_t>(im.W) * 2u;
+            if (aclrtMemcpyAsync(rs.mtp_multi_stage.ptr(), mbytes, rs.mtp_stack[0].ptr(), mbytes,
+                                 ACL_MEMCPY_DEVICE_TO_DEVICE, st) != ACL_SUCCESS) {
+                im.fail(rs, "mtp chain d2d multi");
+                return false;
+            }
+        }
+        if (!rs.mtp_emb_stage.copy_h2d_async(
+                im.mtp_emb_host.data(),
+                static_cast<size_t>(G) * static_cast<size_t>(im.H) * 2u, st) ||
+            !rs.rope_mat.copy_h2d_async(
+                im.rope_host.data(),
+                static_cast<size_t>(G) * static_cast<size_t>(im.hd_q) *
+                    static_cast<size_t>(im.hd_q) * 2u,
+                st) ||
+            !rs.attn_mask_dev.copy_h2d_async(
+                im.attn_mask_host.data(),
+                static_cast<size_t>(G) * static_cast<size_t>(im.G_q) *
+                    static_cast<size_t>(Sm_eff) * 4u,
+                st) ||
+            !rs.kv_idx_i32.copy_h2d_async(
+                im.kv_idx_host.data(),
+                static_cast<size_t>(G) * static_cast<size_t>(im.nkv_local) * 3u * 4u, st)) {
+            im.fail(rs, "mtp chain step h2d");
+            return false;
+        }
+        return true;
+    };
+
+    for (int k = 0; k < K; ++k) {
+        const bool is_last = (k == K - 1);
+        for (int g = 0; g < G; ++g) {
+            const int token =
+                (k == 0) ? first_tokens[static_cast<size_t>(g)]
+                         : drafts_out[static_cast<size_t>(k - 1) * static_cast<size_t>(G) +
+                                      static_cast<size_t>(g)];
+            const int id = (token >= 0 && token < im.vocab_total) ? token : 0;
+            emb->row_f32_into(static_cast<int64_t>(id), im.tmp_row_f32.data());
+            uint16_t* edst = im.mtp_emb_host.data() +
+                             static_cast<size_t>(g) * static_cast<size_t>(im.H);
+            for (int i = 0; i < im.H; ++i) edst[i] = f2h(im.tmp_row_f32[static_cast<size_t>(i)]);
+            const int pos = first_cell_positions[static_cast<size_t>(g)] + k;
+            im.fill_rope_host(pos, im.rope_host.data() +
+                                       static_cast<size_t>(g) * static_cast<size_t>(im.hd_q) *
+                                           static_cast<size_t>(im.hd_q));
+            if (k > 0) {
+                float* mask_dst = im.attn_mask_host.data() +
+                                  static_cast<size_t>(g) * static_cast<size_t>(im.G_q) *
+                                      static_cast<size_t>(Sm_eff);
+                for (int gq = 0; gq < im.G_q; ++gq) {
+                    mask_dst[static_cast<size_t>(gq) * static_cast<size_t>(Sm_eff) +
+                             static_cast<size_t>(pos)] = 0.0f;
+                }
+                for (int h = 0; h < im.nkv_local; ++h) {
+                    im.kv_idx_host[static_cast<size_t>(g) * static_cast<size_t>(im.nkv_local) * 3u +
+                                   static_cast<size_t>(h) * 3u + 2u] = pos;
+                }
+            }
+        }
+        bool need_capture = false;
+        if (k == 0) {
+            for (int r = 0; r < im.world; ++r) {
+                if (im.ranks[r] && (!im.ranks[r]->graphM_valid ||
+                                    im.ranks[r]->graphM_G != G ||
+                                    im.ranks[r]->graphM_Sm != Sm_eff))
+                    need_capture = true;
+            }
+        }
+        if (need_capture) {
+            im.tp.run_all([&](int r) {
+                RankState& rs = *im.ranks[r];
+                if (rs.err) return;
+                aclrtStream st = im.tp.stream(r);
+                if (!stage_step_on_rank(rs, k, st)) return;
+                if (rs.graphM_valid) {
+                    rs.graphM.destroy();
+                    rs.graphM_valid = false;
+                    rs.graphM_G = 0;
+                    rs.graphM_Sm = 0;
+                }
+                int fstack = 0;
+                if (!im.mtp_cell_body_batch(rs, r, G, slots.data(), false, Sm_eff, st,
+                                            im.tp.workspace(r), fstack, true) ||
+                    !im.matmul_run(rs, st, im.tp.workspace(r), rs.head, rs.mtp_sample.ptr(),
+                                   rs.logits_local.ptr(), G) ||
+                    !op_topk_last(st, im.tp.workspace(r), rs.logits_local.ptr(),
+                                  rs.logits_topk_val.ptr(), rs.logits_topk_idx.ptr(), G,
+                                  rs.vocab_l, 2, ACL_FLOAT16)) {
+                    rs.err = true;
+                    return;
+                }
+                if (aclrtSynchronizeStream(st) != ACL_SUCCESS)
+                    im.fail(rs, "mtp chain warmup sync");
+            });
+            im.check_errors("mtp chain warmup");
+            const double t_cap0 = now_ms();
+            im.tp.run_all([&](int r) {
+                RankState& rs = *im.ranks[r];
+                if (rs.err) return;
+                g_op_launches = 0;
+                if (!rs.graphM.begin_capture(im.tp.stream(r)))
+                    im.fail(rs, "mtp chain begin_capture");
+            });
+            im.check_errors("mtp chain begin_capture");
+            im.tp.run_all([&](int r) {
+                RankState& rs = *im.ranks[r];
+                if (rs.err) return;
+                aclrtStream st = im.tp.stream(r);
+                int fstack = 0;
+                if (!im.mtp_cell_body_batch(rs, r, G, slots.data(), false, Sm_eff, st,
+                                            im.tp.workspace(r), fstack, true) ||
+                    !im.matmul_run(rs, st, im.tp.workspace(r), rs.head, rs.mtp_sample.ptr(),
+                                   rs.logits_local.ptr(), G) ||
+                    !op_topk_last(st, im.tp.workspace(r), rs.logits_local.ptr(),
+                                  rs.logits_topk_val.ptr(), rs.logits_topk_idx.ptr(), G,
+                                  rs.vocab_l, 2, ACL_FLOAT16)) {
+                    rs.err = true;
+                }
+            });
+            im.check_errors("mtp chain capture body");
+            im.tp.run_all([&](int r) {
+                RankState& rs = *im.ranks[r];
+                if (rs.err) return;
+                if (!rs.graphM.end_capture(im.tp.stream(r))) {
+                    im.fail(rs, "mtp chain end_capture");
+                    return;
+                }
+                rs.captured_opsM = g_op_launches;
+                rs.graphM_G = G;
+                rs.graphM_Sm = Sm_eff;
+                rs.graphM_valid = true;
+            });
+            im.check_errors("mtp chain end_capture");
+            LOG_INFO(std::string("qwen4_device: mtp-") + std::to_string(G) +
+                     " (G=" + std::to_string(G) + ", Sm=" + std::to_string(Sm_eff) +
+                     ") ACLGraph captured per rank in " +
+                     std::to_string(static_cast<long long>(now_ms() - t_cap0)) + " ms, " +
+                     std::to_string(im.ranks[0] ? im.ranks[0]->captured_opsM : 0ull) +
+                     " device op launches");
+        }
+
+        // Single tp.run_all per step in steady state: H2D/D2D + graphM.replay + D2H + sync.
+        im.tp.run_all([&](int r) {
+            RankState& rs = *im.ranks[r];
+            if (rs.err) return;
+            aclrtStream st = im.tp.stream(r);
+            if (!need_capture && !stage_step_on_rank(rs, k, st)) return;
+            if (!rs.graphM.replay(st)) {
+                im.fail(rs, "mtp chain replay");
+                return;
+            }
+            if (is_last && last_multi_out && r == 0) {
+                if (!rs.mtp_stack[0].copy_d2h_async(
+                        rs.host_mtp_multi_h.data(),
+                        static_cast<size_t>(G) * static_cast<size_t>(im.W) * 2u, st)) {
+                    im.fail(rs, "mtp chain last multi d2h");
+                    return;
+                }
+            }
+            if (!rs.logits_topk_val.copy_d2h_async(
+                    rs.host_logits_topk_val.data(),
+                    static_cast<size_t>(G) * 2u * 2u, st) ||
+                !rs.logits_topk_idx.copy_d2h_async(
+                    rs.host_logits_topk_idx.data(),
+                    static_cast<size_t>(G) * 2u * 8u, st)) {
+                im.fail(rs, "mtp chain topk d2h");
+                return;
+            }
+            if (aclrtSynchronizeStream(st) != ACL_SUCCESS) {
+                im.fail(rs, "mtp chain replay sync");
+            }
+        });
+        im.check_errors("mtp chain replay");
+
+        if (!detail::merge_topk_argmax(G, im.world, vl.data(), vo.data(), tv.data(), ti.data(),
+                                       step_argmax)) {
+            im.tp.run_all([&](int r) {
+                RankState& rs = *im.ranks[r];
+                if (rs.err) return;
+                if (!rs.logits_local.copy_d2h(
+                        rs.host_logits_h.data(),
+                        static_cast<size_t>(G) * static_cast<size_t>(rs.vocab_l) * 2u)) {
+                    im.fail(rs, "mtp chain fallback logits d2h");
+                }
+            });
+            im.check_errors("mtp chain fallback logits d2h");
+            im.host_logits_argmax(G, step_argmax);
+        }
+        for (int g = 0; g < G; ++g) {
+            drafts_out[static_cast<size_t>(k) * static_cast<size_t>(G) +
+                       static_cast<size_t>(g)] = step_argmax[static_cast<size_t>(g)];
+        }
+    }
+
+    if (last_multi_out) {
+        const RankState& rs0 = *im.ranks[0];
+        const size_t n = static_cast<size_t>(G) * static_cast<size_t>(im.W);
+        for (size_t i = 0; i < n; ++i) (*last_multi_out)[i] = h2f(rs0.host_mtp_multi_h[i]);
+    }
+}
+
 void DeviceQwen4Executor::verify_t2_slot0_argmax(const std::vector<int>& token_ids, int pos_offset,
                                                  std::vector<float>* multi_hidden_out,
                                                  std::vector<int>& argmax_out) {

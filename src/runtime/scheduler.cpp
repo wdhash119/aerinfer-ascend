@@ -154,6 +154,7 @@ struct Scheduler::Impl {
     int multi_spec_k_ = 3;       // Phase 11A/11B: multi-slot spec K (PROTO_MULTI_SPEC_K, 1..3)
     int multi_spec_k2_max_g_ = 4;  // Phase 11A: max G_total using K=2 (PROTO_MULTI_SPEC_K2_MAX_G)
     int multi_spec_k3_max_g_ = 2;  // Phase 11B: max G_total using K=3 (PROTO_MULTI_SPEC_K3_MAX_G)
+    bool mtp_chain_ = true;        // Phase 12B: chained D2D MTP draft (PROTO_MTP_CHAIN=0|1)
     bool trace = false;      // PROTO_SCHED_TRACE=1
     int prefill_cursor = 0;  // round-robin cursor over slots for prefill chunks
 
@@ -277,6 +278,7 @@ struct Scheduler::Impl {
         if (multi_spec_k2_max_g_ < 0) multi_spec_k2_max_g_ = 0;
         multi_spec_k3_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K3_MAX_G", 2);
         if (multi_spec_k3_max_g_ < 0) multi_spec_k3_max_g_ = 0;
+        mtp_chain_ = (parse_int_env("PROTO_MTP_CHAIN", 1) != 0);
         {
             int cap_pos = parse_int_env("PROTO_DUMMY_CAP", 1024);
             if (cap_pos < 4) cap_pos = 1024;
@@ -1234,10 +1236,21 @@ struct Scheduler::Impl {
             r.spec_draft_row = i;
         }
         const auto td0 = std::chrono::steady_clock::now();
-        draft_sample_.resize(static_cast<size_t>(G_total) * H);
-        draft_multi_.resize(static_cast<size_t>(G_total) * W);
-        if (K_wave >= 2) draft_multi2_.resize(static_cast<size_t>(G_total) * W);
-        if (simple_all) {
+        if (simple_all && mtp_chain_) {
+            ex.mtp_draft_chain_argmax(batch_slots_, batch_anchors_.data(), batch_cell_tok_.data(),
+                                      batch_cell_pos_.data(), K_wave, draft_argmax_, &draft_multi_);
+            for (int i = 0; i < G_total; ++i) {
+                Req& r = *all_real_[static_cast<size_t>(i)];
+                r.spec_draft = draft_argmax_[static_cast<size_t>(i)];
+                if (K_wave >= 2)
+                    r.spec_draft2 = draft_argmax_[static_cast<size_t>(G_total + i)];
+                if (K_wave >= 3)
+                    r.spec_draft3 = draft_argmax_[static_cast<size_t>(2 * G_total + i)];
+            }
+        } else if (simple_all) {
+            draft_sample_.resize(static_cast<size_t>(G_total) * H);
+            draft_multi_.resize(static_cast<size_t>(G_total) * W);
+            if (K_wave >= 2) draft_multi2_.resize(static_cast<size_t>(G_total) * W);
             draft_argmax_.resize(static_cast<size_t>(G_total));
             for (int k = 0; k < K_wave; ++k) {
                 if (k > 0) {
@@ -1263,7 +1276,11 @@ struct Scheduler::Impl {
                     else r.spec_draft3 = tok;
                 }
             }
+            if ((K_wave - 1) % 2 == 1) draft_multi_.swap(draft_multi2_);
         } else {
+            draft_sample_.resize(static_cast<size_t>(G_total) * H);
+            draft_multi_.resize(static_cast<size_t>(G_total) * W);
+            if (K_wave >= 2) draft_multi2_.resize(static_cast<size_t>(G_total) * W);
             draft_logits_.resize(static_cast<size_t>(G_total) * V);
             for (int k = 0; k < K_wave; ++k) {
                 if (k > 0) {
@@ -1297,6 +1314,7 @@ struct Scheduler::Impl {
                     }
                 }
             }
+            if ((K_wave - 1) % 2 == 1) draft_multi_.swap(draft_multi2_);
         }
         const double draft_ms = ms_since(td0);
         if (trace) {
@@ -1534,9 +1552,7 @@ struct Scheduler::Impl {
                                 : (K_wave == 2 ? wave_drafts2_[static_cast<size_t>(g)]
                                                : wave_drafts_[static_cast<size_t>(g)]));
                 paste_cells_.push_back(old_pos + K_wave - 1);
-                const float* mp =
-                    (((K_wave - 1) % 2 == 0) ? draft_multi_.data() : draft_multi2_.data()) +
-                    static_cast<size_t>(drow) * W;
+                const float* mp = draft_multi_.data() + static_cast<size_t>(drow) * W;
                 paste_mprev_.insert(paste_mprev_.end(), mp, mp + W);
             }
         }
@@ -1567,22 +1583,34 @@ struct Scheduler::Impl {
         while (K > 1 && old_pos + K >= max_seq_) --K;
         const int T = K + 1;
 
-        // Phase 9/10C/11B: K-step chained MTP draft (K in {1..4}) via device argmax.
+        // Phase 9/10C/11B/12B: K-step chained MTP draft (K in {1..4}) via device argmax.
         const auto td0 = std::chrono::steady_clock::now();
         int drafts[4] = {0, 0, 0, 0};
-        int prev_tok = r.spec_first_token;
-        for (int k = 0; k < K; ++k) {
-            const float* in_m = (k == 0) ? r.spec_anchor.data()
-                                         : ((k % 2 == 1) ? fast_multi_.data() : fast_multi2_.data());
-            std::vector<float>& out_m = (k % 2 == 0) ? fast_multi_ : fast_multi2_;
-            int cell_pos = old_pos - 1 + k;
-            ex.mtp_cells_batch_argmax(slot0_vec, in_m, &prev_tok, &cell_pos, fast_sh_, out_m,
-                                      fast_draft_argmax_);
-            if (fast_draft_argmax_.size() != 1) {
-                throw std::runtime_error("scheduler: fast draft argmax size mismatch");
+        if (mtp_chain_) {
+            int cell_pos0 = old_pos - 1;
+            ex.mtp_draft_chain_argmax(slot0_vec, r.spec_anchor.data(), &r.spec_first_token,
+                                      &cell_pos0, K, fast_draft_argmax_, &fast_multi_);
+            if (static_cast<int>(fast_draft_argmax_.size()) != K) {
+                throw std::runtime_error("scheduler: fast draft chain argmax size mismatch");
             }
-            drafts[k] = fast_draft_argmax_[0];
-            prev_tok = drafts[k];
+            for (int k = 0; k < K; ++k) drafts[k] = fast_draft_argmax_[static_cast<size_t>(k)];
+        } else {
+            int prev_tok = r.spec_first_token;
+            for (int k = 0; k < K; ++k) {
+                const float* in_m =
+                    (k == 0) ? r.spec_anchor.data()
+                             : ((k % 2 == 1) ? fast_multi_.data() : fast_multi2_.data());
+                std::vector<float>& out_m = (k % 2 == 0) ? fast_multi_ : fast_multi2_;
+                int cell_pos = old_pos - 1 + k;
+                ex.mtp_cells_batch_argmax(slot0_vec, in_m, &prev_tok, &cell_pos, fast_sh_, out_m,
+                                          fast_draft_argmax_);
+                if (fast_draft_argmax_.size() != 1) {
+                    throw std::runtime_error("scheduler: fast draft argmax size mismatch");
+                }
+                drafts[k] = fast_draft_argmax_[0];
+                prev_tok = drafts[k];
+            }
+            if ((K - 1) % 2 == 1) fast_multi_.swap(fast_multi2_);
         }
         r.spec_draft = drafts[0];
         const double draft_ms = ms_since(td0);
@@ -1627,10 +1655,8 @@ struct Scheduler::Impl {
                 const auto tp0 = std::chrono::steady_clock::now();
                 int tok = drafts[K - 1];
                 int cp = old_pos + K - 1;  // SpecRunner: pos_ + K - 1
-                const float* last_m =
-                    ((K - 1) % 2 == 0) ? fast_multi_.data() : fast_multi2_.data();
-                ex.mtp_cells_batch(slot0_vec, last_m, &tok, &cp, paste_sh_, paste_mo_, nullptr,
-                                   /*need_outputs=*/false);
+                ex.mtp_cells_batch(slot0_vec, fast_multi_.data(), &tok, &cp, paste_sh_, paste_mo_,
+                                   nullptr, /*need_outputs=*/false);
                 paste_ms = ms_since(tp0);
             }
         }
