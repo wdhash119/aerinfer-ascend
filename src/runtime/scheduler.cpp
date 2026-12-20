@@ -1,0 +1,1502 @@
+// proto/runtime/scheduler.cpp — Phase 7c continuous-batching scheduler:
+//   * chunked multi-token prefill (DeviceQwen4Executor::forward_rows): every
+//     iteration advances one chunk for EACH prefilling request (round-robin
+//     slot order, at most one chunk per slot per iteration) so short prompts
+//     finish in a single iteration and long prompts still let decoding advance;
+//   * batched MTP warm: after the prefill round, all spec_active && !warmed
+//     requests are warmed together, per cell position t across slots
+//     (mtp_cells_batch, need_outputs=false kv-only), then prompt_multi freed;
+//   * greedy requests with effective spec_k == 1 run multi-slot MTP K=1
+//     speculative decode: waves of up to 4 real slots padded with dummy slots
+//     to 4. With simple greedy (temperature <= 0 && repeat_penalty == 1, i.e.
+//     Sampler::sample is a pure argmax) draft/verify use the argmax device APIs
+//     (mtp_cells_batch_argmax / verify_pairs_step_argmax) and persistent
+//     scheduler buffers; other greedy requests (repeat_penalty != 1) fall back
+//     to full logits + Sampler. A single active request on slot 0 runs the
+//     legacy slot-0 T=2 verify fast path (forward_ex/mtp_layer/head_logits/
+//     rollback_after_verify), mirroring SpecRunnerT K=1;
+//   * plain decode (non-greedy, --spec-k 0 or spec_k != 1) uses step_batch /
+//     legacy slot-0 forward_ex.
+#include "proto/runtime/scheduler.h"
+
+#include <algorithm>
+#include <chrono>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <future>
+#include <mutex>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+namespace proto::runtime {
+
+namespace {
+
+// Batch ACLGraph width selected through PROTO_GRAPH_SIZES (values >= 3 are the
+// multi-slot batch bucket; width N requires the exact slot set {0..N-1}).
+int parse_batch_bucket() {
+    const char* gs = std::getenv("PROTO_GRAPH_SIZES");
+    if (!gs || !*gs) return 0;
+    const std::string str(gs);
+    size_t pos = 0;
+    int width = 0;
+    while (pos <= str.size()) {
+        const size_t comma = str.find(',', pos);
+        const std::string tok =
+            str.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        if (!tok.empty()) {
+            const int v = std::atoi(tok.c_str());
+            if (v >= 3 && v <= 16) width = v;
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return width;
+}
+
+bool env_is_one(const char* name) {
+    const char* e = std::getenv(name);
+    return e && e[0] == '1' && e[1] == '\0';
+}
+
+int parse_int_env(const char* name, int def) {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return def;
+    char* endp = nullptr;
+    const long v = std::strtol(e, &endp, 10);
+    if (endp == e) return def;
+    return static_cast<int>(v);
+}
+
+double ms_since(const std::chrono::steady_clock::time_point& t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+        .count();
+}
+
+std::string join_ints(const std::vector<int>& v, size_t n) {
+    std::string s;
+    for (size_t i = 0; i < n && i < v.size(); ++i) {
+        if (i) s += ",";
+        s += std::to_string(v[i]);
+    }
+    return s;
+}
+
+}  // namespace
+
+// ===========================================================================
+// Scheduler::Impl
+// ===========================================================================
+
+struct Scheduler::Impl {
+    struct Req {
+        uint64_t id = 0;
+        std::vector<int> prompt_ids;
+        SamplingParams params;
+        std::function<void(const std::string&)> on_token;
+        std::function<bool()> should_abort;
+        std::mt19937 rng;
+        std::vector<int> generated;  // prompt + generated (sampler history)
+        std::string text_acc;
+        int prompt_len = 0;
+        int slot = -1;
+        int prefill_done = 0;  // prompt tokens consumed so far
+        bool prefill_finished = false;
+        int feed_token = -1;  // last generated token to feed in the next step
+        int feed_pos = 0;     // its position
+        bool aborted = false;
+        bool finished = false;
+        std::string finish_reason;
+        std::promise<GenerateResult> promise;
+
+        // --- Phase 7 MTP K=1 speculative decode state (greedy only) ---------
+        // spec_eligible: params.temperature <= 0 && scheduler spec mode (fixed
+        // at admission). spec_active: prefill done and the spec state below is
+        // initialized. spec_warmed: MTP KV warmed over the prompt.
+        bool spec_eligible = false;
+        bool spec_active = false;
+        bool spec_warmed = false;
+        std::vector<float> prompt_multi;  // [prefill_done * W] during prefill
+        std::vector<float> spec_anchor;   // [W] main hidden at spec_pos-1
+        int spec_first_token = -1;        // u at spec_pos
+        int spec_pos = 0;                 // position of spec_first_token
+        int spec_draft = -1;              // last draft token (diagnostics)
+        int spec_draft_row = -1;          // row in Phase-8c batched draft outputs
+    };
+
+    models::DeviceQwen4Executor& ex;
+    const BpeTokenizer& tok;
+    int spec_tokens = 0;        // requested spec k (0..3); only K=1 uses MTP here
+    bool spec_mode_ = false;    // spec_tokens == 1 && MTP available
+    uint32_t master_seed = 0;
+    std::function<uint32_t(const SamplingParams&)> seed_fn;
+    int nslots = 1;
+    int batch_width = 0;   // width of the executor's batch ACLGraph bucket (0 = none)
+    bool pair_graph_ = false;  // PROTO_PAIR_GRAPH=1: bucket N is the pair-4 verify graph
+    int W_ = 0;            // pre-final-mixer HC stack width (hc_count * hidden_size)
+    int H_ = 0;            // model hidden size
+    int vocab_ = 0;        // total vocabulary
+    int max_seq_ = 4096;   // device KV capacity (PROTO_DEVICE_MAX_SEQ / default 4096)
+    // Synthetic dummy positions stay bounded (the device KV cache is max_seq
+    // deep); a dummy slot is reset once its next position would reach the cap.
+    int dummy_cap_ = 1024;
+    int prefill_chunk = 32;  // PROTO_PREFILL_CHUNK (1..32)
+    bool trace = false;      // PROTO_SCHED_TRACE=1
+    int prefill_cursor = 0;  // round-robin cursor over slots for prefill chunks
+
+    std::vector<int> free_slots;  // ascending: smallest slot id reused first
+    std::vector<char> dummy_active;  // dummy state valid at dummy_pos[slot]
+    std::vector<int> dummy_pos;
+    std::vector<std::shared_ptr<Req>> active;  // scheduler thread only
+    std::deque<std::shared_ptr<Req>> pending;  // guarded by mu
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stop_flag = false;
+    bool started = false;
+    std::thread thread;
+    uint64_t next_id = 0;
+
+    // --- persistent scratch buffers (Phase 7c: no per-wave allocation) -----
+    // Prefill chunk staging.
+    std::vector<int> prefill_toks_;
+    std::vector<int> prefill_pos_;
+    std::vector<int> one_slot_;
+    std::vector<float> multi_tmp_;  // [n*W] forward_rows multi_out
+    // Batched MTP warm staging (per cell position t across ready slots).
+    std::vector<int> warm_slots_;
+    std::vector<int> warm_toks_;
+    std::vector<int> warm_pos_;
+    std::vector<float> warm_multi_;  // [G*W]
+    std::vector<float> warm_sh_;     // untouched (kv-only)
+    std::vector<float> warm_mo_;     // untouched (kv-only)
+    // Spec wave staging / outputs.
+    std::vector<int> wave_real_slots_;
+    std::vector<int> wave_cell_pos_;
+    std::vector<int> wave_cell_tok_;
+    std::vector<int> wave_drafts_;
+    std::vector<float> wave_anchors_;  // [G_real*W]
+    std::vector<float> draft_sample_;  // [G_real*H]
+    std::vector<float> draft_multi_;   // [G_real*W]
+    std::vector<float> draft_logits_;  // [G_real*V] fallback only
+    std::vector<int> draft_argmax_;    // [G_real] simple path
+    std::vector<int> wave_slots_;      // verify slots [G4]
+    std::vector<int> wave_tokens_;     // [2*G4]
+    std::vector<int> wave_positions_;  // [2*G4]
+    std::vector<int> wave_argmax_;     // [2*G4] simple path
+    std::vector<float> wave_multi_;    // [2*G4*W]
+    std::vector<float> wave_logits_;   // [2*G4*V] fallback only
+    std::vector<int> wave_keep_;       // [G4]
+    std::vector<int> wave_acc_;        // [G_real]
+    std::vector<int> wave_corr_;       // [G_real]
+    std::vector<int> wave_old_pos_;    // [G_real] pre-round spec_pos (trace)
+    std::vector<int> wave_dslots_;     // dummy slots picked for a wave
+    std::vector<Req*> wave_reqs_;      // up to 4 real requests of a wave
+    std::vector<Req*> wave_ready_;     // ready spec requests for this iteration
+    // Phase 8-C: cross-wave batched draft/paste staging (G_total <= 8).
+    std::vector<Req*> all_real_;       // every real slot of every wave (wave-major)
+    std::vector<int> batch_wave_ends_; // cumulative end index of each wave
+    std::vector<int> batch_slots_;
+    std::vector<int> batch_cell_pos_;
+    std::vector<int> batch_cell_tok_;
+    std::vector<float> batch_anchors_; // [G_total*W]
+    int batch_gtotal_ = 0;
+    std::vector<int> hist_buf_;        // fallback row1 sampler history (+draft)
+    std::vector<int> paste_slots_;
+    std::vector<int> paste_toks_;
+    std::vector<int> paste_cells_;
+    std::vector<float> paste_mprev_;   // [G*W]
+    std::vector<float> paste_sh_;
+    std::vector<float> paste_mo_;
+    // c=1 fast path (legacy slot-0 T=2 API) output buffers.
+    std::vector<float> fast_sh_;
+    std::vector<float> fast_multi_;
+    std::vector<float> fast_logits_;
+    std::vector<float> fast_vmulti_;
+    // Fallback single-row sampler scratch.
+    std::vector<float> sample_lg_;
+
+    Impl(models::DeviceQwen4Executor& ex_, const BpeTokenizer& tok_, int spec_tokens_,
+         uint32_t master_seed_,
+         std::function<uint32_t(const SamplingParams&)> seed_fn_)
+        : ex(ex_), tok(tok_), spec_tokens(spec_tokens_), master_seed(master_seed_),
+          seed_fn(std::move(seed_fn_)) {
+        const int cap = ex.slot_capacity();
+        nslots = std::min(cap > 0 ? cap : 1, 16);
+        if (nslots < 1) nslots = 1;
+        batch_width = parse_batch_bucket();
+        if (batch_width > nslots) batch_width = 0;
+        pair_graph_ = env_is_one("PROTO_PAIR_GRAPH");
+        const auto& cfg = ex.config();
+        W_ = static_cast<int>(cfg.hc_count) * static_cast<int>(cfg.hidden_size);
+        H_ = static_cast<int>(cfg.hidden_size);
+        vocab_ = static_cast<int>(cfg.vocab_size);
+        if (W_ <= 0 || H_ <= 0 || vocab_ <= 0) {
+            throw std::runtime_error("scheduler: invalid model config (W/H/vocab)");
+        }
+        max_seq_ = parse_int_env("PROTO_DEVICE_MAX_SEQ", 4096);
+        if (max_seq_ <= 0) max_seq_ = 4096;
+        dummy_active.assign(static_cast<size_t>(nslots), 0);
+        dummy_pos.assign(static_cast<size_t>(nslots), 0);
+        for (int s = 0; s < nslots; ++s) free_slots.push_back(s);
+
+        prefill_chunk = parse_int_env("PROTO_PREFILL_CHUNK", 32);
+        if (prefill_chunk < 1) prefill_chunk = 1;
+        if (prefill_chunk > 32) prefill_chunk = 32;
+        {
+            int cap_pos = parse_int_env("PROTO_DUMMY_CAP", 1024);
+            if (cap_pos < 4) cap_pos = 1024;
+            cap_pos -= (cap_pos % 2);  // even: pair waves advance by 2
+            if (cap_pos < 4) cap_pos = 4;
+            dummy_cap_ = cap_pos;
+        }
+        trace = env_is_one("PROTO_SCHED_TRACE");
+
+        // Reserve persistent buffers once (steady-state waves never allocate).
+        prefill_toks_.reserve(32);
+        prefill_pos_.reserve(32);
+        one_slot_.reserve(1);
+        warm_slots_.reserve(8);
+        warm_toks_.reserve(8);
+        warm_pos_.reserve(8);
+        warm_multi_.reserve(static_cast<size_t>(8) * W_);
+        wave_real_slots_.reserve(4);
+        wave_cell_pos_.reserve(4);
+        wave_cell_tok_.reserve(4);
+        wave_drafts_.reserve(4);
+        wave_anchors_.reserve(static_cast<size_t>(4) * W_);
+        draft_sample_.reserve(static_cast<size_t>(8) * H_);
+        draft_multi_.reserve(static_cast<size_t>(8) * W_);
+        draft_argmax_.reserve(8);
+        wave_slots_.reserve(4);
+        wave_tokens_.reserve(8);
+        wave_positions_.reserve(8);
+        wave_argmax_.reserve(8);
+        wave_multi_.reserve(static_cast<size_t>(8) * W_);
+        wave_keep_.reserve(4);
+        wave_acc_.reserve(4);
+        wave_corr_.reserve(4);
+        wave_old_pos_.reserve(4);
+        wave_dslots_.reserve(4);
+        wave_reqs_.reserve(4);
+        wave_ready_.reserve(8);
+        all_real_.reserve(8);
+        batch_wave_ends_.reserve(4);
+        batch_slots_.reserve(8);
+        batch_cell_pos_.reserve(8);
+        batch_cell_tok_.reserve(8);
+        batch_anchors_.reserve(static_cast<size_t>(8) * W_);
+        hist_buf_.reserve(1024);
+        paste_slots_.reserve(8);
+        paste_toks_.reserve(8);
+        paste_cells_.reserve(8);
+        paste_mprev_.reserve(static_cast<size_t>(8) * W_);
+        paste_sh_.reserve(static_cast<size_t>(8) * H_);
+        paste_mo_.reserve(static_cast<size_t>(8) * W_);
+        fast_sh_.reserve(H_);
+        fast_multi_.reserve(W_);
+        fast_vmulti_.reserve(static_cast<size_t>(2) * W_);
+        sample_lg_.reserve(vocab_);
+
+        spec_mode_ = (spec_tokens == 1) && ex.mtp_available();
+        if (spec_tokens == 1 && !spec_mode_) {
+            LOG_WARN("scheduler: MTP K=1 requested but the executor has no draft block; "
+                     "running plain batched decode");
+        } else if (spec_tokens > 1) {
+            LOG_INFO("scheduler: spec_k=" + std::to_string(spec_tokens) +
+                     " is not used by the continuous-batching scheduler; running plain batched "
+                     "decode (use --spec-k 1 for scheduler MTP)");
+        }
+        LOG_INFO("scheduler: slots=" + std::to_string(nslots) + " prefill_chunk=" +
+                 std::to_string(prefill_chunk) + " dummy_cap=" + std::to_string(dummy_cap_) +
+                 " spec_k=" + std::to_string(spec_tokens) +
+                 " sched_mtp=" + std::to_string(spec_mode_ ? 1 : 0) +
+                 " pair_graph=" + std::to_string(pair_graph_ ? 1 : 0) +
+                 " trace=" + std::to_string(trace ? 1 : 0));
+    }
+
+    void start() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (started) return;
+            started = true;
+        }
+        thread = std::thread([this] { thread_main(); });
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop_flag = true;
+        }
+        cv.notify_all();
+        if (thread.joinable()) thread.join();
+
+        std::deque<std::shared_ptr<Req>> pend;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            pend.swap(pending);
+        }
+        for (auto& r : pend) {
+            if (r->finished) continue;
+            r->aborted = true;
+            r->finish_reason = "abort";
+            r->finished = true;
+            try {
+                r->promise.set_value(make_result(*r));
+            } catch (...) {
+            }
+        }
+        for (auto& r : active) {
+            if (r->finished) continue;
+            r->aborted = true;
+            r->finish_reason = "abort";
+            r->finished = true;
+            try {
+                r->promise.set_value(make_result(*r));
+            } catch (...) {
+            }
+        }
+        active.clear();
+        free_slots.clear();
+        for (int s = 0; s < nslots; ++s) free_slots.push_back(s);
+        std::fill(dummy_active.begin(), dummy_active.end(), 0);
+        std::fill(dummy_pos.begin(), dummy_pos.end(), 0);
+    }
+
+    GenerateResult make_result(const Req& r) const {
+        GenerateResult res;
+        res.text = r.text_acc;
+        const size_t P = static_cast<size_t>(r.prompt_len);
+        if (r.generated.size() > P) {
+            res.token_ids.assign(r.generated.begin() + static_cast<long>(P), r.generated.end());
+        }
+        res.prompt_tokens = r.prompt_len;
+        res.completion_tokens = static_cast<int>(res.token_ids.size());
+        res.aborted = r.aborted;
+        res.finish_reason =
+            r.finish_reason.empty() ? (r.aborted ? std::string("abort") : std::string("stop"))
+                                    : r.finish_reason;
+        return res;
+    }
+
+    GenerateResult run(std::vector<int> prompt_ids, const SamplingParams& params,
+                       const std::function<void(const std::string&)>& on_token,
+                       const std::function<bool()>& should_abort) {
+        auto r = std::make_shared<Req>();
+        r->prompt_ids = std::move(prompt_ids);
+        r->prompt_len = static_cast<int>(r->prompt_ids.size());
+        r->params = params;
+        r->on_token = on_token;
+        r->should_abort = should_abort;
+        r->generated = r->prompt_ids;
+        const uint32_t seed = seed_fn ? seed_fn(params) : master_seed;
+        r->rng.seed(static_cast<std::mt19937::result_type>(seed));
+
+        // Empty prompt or zero token budget: same empty-result semantics as the
+        // serial loop (no forward needed).
+        if (r->prompt_len <= 0 || params.max_tokens <= 0) {
+            r->finish_reason = "stop";
+            r->finished = true;
+            return make_result(*r);
+        }
+
+        auto fut = r->promise.get_future();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (stop_flag) {
+                r->aborted = true;
+                r->finish_reason = "abort";
+                r->finished = true;
+                return make_result(*r);
+            }
+            r->id = ++next_id;
+            pending.push_back(r);
+        }
+        cv.notify_one();
+        return fut.get();
+    }
+
+    // --- scheduler thread --------------------------------------------------
+    void thread_main() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [this] {
+                    return stop_flag || !pending.empty() || !active.empty();
+                });
+                if (stop_flag) break;
+            }
+            try {
+                step_iteration();
+            } catch (const std::exception& e) {
+                LOG_ERROR(std::string("scheduler: step error: ") + e.what());
+                fail_all(std::string("scheduler: ") + e.what());
+            } catch (...) {
+                LOG_ERROR("scheduler: unknown step error");
+                fail_all("scheduler: unknown error");
+            }
+        }
+    }
+
+    void mark_abort(Req& r) {
+        r.aborted = true;
+        r.finish_reason = "abort";
+        r.finished = true;
+    }
+
+    void mark_length(Req& r) {
+        r.finish_reason = "length";
+        r.finished = true;
+    }
+
+    void release_prompt_multi(Req& r) {
+        if (!r.prompt_multi.empty()) {
+            r.prompt_multi.clear();
+            r.prompt_multi.shrink_to_fit();
+        }
+    }
+
+    void step_iteration() {
+        // 1) Mark aborted active requests and abort queued pending ones.
+        for (auto& r : active) {
+            if (!r->finished && r->should_abort && r->should_abort()) mark_abort(*r);
+        }
+        sweep_pending_aborts();
+
+        // 2) Admit pending requests into every free slot so they can be batched
+        //    together with the already-active requests.
+        admit_pending();
+
+        // 3) Prefill: one chunk for EACH prefilling request this iteration
+        //    (round-robin slot order), then batch-warm all newly ready spec
+        //    requests, then decode: plain (step_batch / T=1 graph) followed by
+        //    spec waves (or the c=1 slot-0 T=2 fast path).
+        if (!active.empty()) {
+            prefill_round();
+            warm_ready_specs();
+            plain_decode_step();
+            bool fast = false;
+            if (active.size() == 1) {
+                Req& r = *active[0];
+                if (!r.finished && r.prefill_finished && r.spec_active && r.spec_warmed &&
+                    r.slot == 0) {
+                    if (r.spec_pos + 1 >= max_seq_) {
+                        mark_length(r);
+                    } else if (r.should_abort && r.should_abort()) {
+                        mark_abort(r);
+                    } else {
+                        spec_single_fast_path(r);
+                    }
+                    fast = true;
+                }
+            }
+            if (!fast) process_spec_waves();
+        }
+
+        // 4) Deliver finished requests and recycle their slots.
+        reap_finished();
+    }
+
+    // Clears one slot's main-model state (GDN/conv/PLE/host seq) and its MTP
+    // K/V cache, and invalidates any dummy bookkeeping.
+    void reset_slot_device(int slot) {
+        ex.slot_reset(slot);
+        if (ex.mtp_available()) ex.mtp_reset_slot(slot);
+        dummy_active[static_cast<size_t>(slot)] = 0;
+        dummy_pos[static_cast<size_t>(slot)] = 0;
+    }
+
+    void admit_pending() {
+        for (;;) {
+            std::shared_ptr<Req> r;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (pending.empty() || free_slots.empty()) return;
+                r = pending.front();
+                pending.pop_front();
+            }
+            if (r->should_abort && r->should_abort()) {
+                r->aborted = true;
+                r->finish_reason = "abort";
+                r->finished = true;
+                try {
+                    r->promise.set_value(make_result(*r));
+                } catch (...) {
+                }
+                continue;
+            }
+            const int slot = free_slots.front();
+            free_slots.erase(free_slots.begin());
+            // Residual boundary: a prompt longer than the device KV capacity
+            // cannot be prefilled at all. Finish this request cleanly with an
+            // empty length result instead of letting the device throw and
+            // fail_all() unrelated active/pending requests.
+            if (r->prompt_len > max_seq_) {
+                r->finish_reason = "length";
+                r->finished = true;
+                LOG_WARN("scheduler: req=" + std::to_string(r->id) + " prompt_len=" +
+                         std::to_string(r->prompt_len) + " exceeds max_seq=" +
+                         std::to_string(max_seq_) + "; finishing with length (empty)");
+                try {
+                    r->promise.set_value(make_result(*r));
+                } catch (...) {
+                }
+                free_slots.insert(free_slots.begin(), slot);
+                continue;
+            }
+            r->slot = slot;
+            r->prefill_done = 0;
+            r->prefill_finished = false;
+            r->feed_token = -1;
+            r->feed_pos = 0;
+            r->spec_eligible = spec_mode_ && r->params.temperature <= 0.0f;
+            r->spec_active = false;
+            r->spec_warmed = false;
+            r->spec_first_token = -1;
+            r->spec_pos = 0;
+            r->spec_draft = -1;
+            r->spec_draft_row = -1;
+            r->prompt_multi.clear();
+            r->spec_anchor.clear();
+            if (r->spec_eligible) {
+                // One allocation up front for [P*W] prefill multi rows; freed
+                // right after the batched MTP warm.
+                r->prompt_multi.reserve(static_cast<size_t>(r->prompt_len) *
+                                        static_cast<size_t>(W_));
+                r->spec_anchor.reserve(static_cast<size_t>(W_));
+            }
+            // Clears stale state from a previous request or from dummy padding.
+            reset_slot_device(slot);
+            if (trace) {
+                LOG_INFO("sched trace: admit req=" + std::to_string(r->id) + " slot=" +
+                         std::to_string(slot) + " prompt_len=" + std::to_string(r->prompt_len) +
+                         " spec=" + std::to_string(r->spec_eligible ? 1 : 0) +
+                         " active=" + std::to_string(active.size() + 1));
+            }
+            active.push_back(r);
+        }
+    }
+
+    void sweep_pending_aborts() {
+        std::deque<std::shared_ptr<Req>> all;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (pending.empty()) return;
+            all.swap(pending);
+        }
+        for (auto& r : all) {
+            if (r->should_abort && r->should_abort()) {
+                r->aborted = true;
+                r->finish_reason = "abort";
+                r->finished = true;
+                try {
+                    r->promise.set_value(make_result(*r));
+                } catch (...) {
+                }
+            } else {
+                std::lock_guard<std::mutex> lk(mu);
+                pending.push_back(r);
+            }
+        }
+    }
+
+    int sample_token(Req& r, std::vector<float> logits) const {
+        Sampler sampler(r.rng);
+        return sampler.sample(logits, r.generated, r.params);
+    }
+
+    // Greedy / penalised sampling from one raw logits row (row .. row+vocab_)
+    // via the persistent scratch buffer (no allocation per call).
+    int sample_row(Req& r, const float* row, const std::vector<int>& history) {
+        const size_t V = static_cast<size_t>(vocab_);
+        sample_lg_.resize(V);
+        std::memcpy(sample_lg_.data(), row, V * sizeof(float));
+        Sampler sampler(r.rng);
+        return sampler.sample(sample_lg_, history, r.params);
+    }
+
+    // Exact-equivalence predicate for the argmax device fast path:
+    // Sampler::sample returns std::max_element(logits) when temperature <= 0
+    // (first maximum, before any top_k/top_p/nucleus handling); with
+    // repeat_penalty == 1.0f the logits are left untouched first. Any other
+    // greedy request (repeat_penalty != 1) needs full logits + Sampler.
+    static bool simple_greedy(const Req& r) {
+        return r.params.temperature <= 0.0f && r.params.repeat_penalty == 1.0f;
+    }
+
+    // Applies one generated token with the engine's stop/length semantics.
+    // Returns true when the request finishes.
+    bool handle_token(Req& r, int tok_id) {
+        r.generated.push_back(tok_id);
+        bool stop = false;
+        for (int st : r.params.stop_tokens) {
+            if (tok_id == st) {
+                stop = true;
+                break;
+            }
+        }
+        const std::string token_text = tok.decode_token(tok_id);
+        if (!stop) {
+            r.text_acc += token_text;
+            if (r.on_token) r.on_token(token_text);
+        }
+        if (stop) {
+            r.finish_reason = "stop";
+            r.finished = true;
+            return true;
+        }
+        const int done_tokens = static_cast<int>(r.generated.size()) - r.prompt_len;
+        if (done_tokens >= r.params.max_tokens) {
+            r.finish_reason = "length";
+            r.finished = true;
+            return true;
+        }
+        return false;
+    }
+
+    // SpecRunner commit_token semantics: abort check + handle_token.
+    bool spec_commit_token(Req& r, int tok_id) {
+        if (r.should_abort && r.should_abort()) {
+            mark_abort(r);
+            return true;
+        }
+        return handle_token(r, tok_id);
+    }
+
+    // --- prefill: one chunk per request per iteration ----------------------
+    void prefill_round() {
+        std::vector<Req*> waiting;
+        waiting.reserve(active.size());
+        for (auto& rp : active) {
+            Req& r = *rp;
+            if (r.finished || r.prefill_finished) continue;
+            waiting.push_back(&r);
+        }
+        if (waiting.empty()) return;
+        std::sort(waiting.begin(), waiting.end(),
+                  [](const Req* a, const Req* b) { return a->slot < b->slot; });
+        // Round-robin slot order: start at prefill_cursor, wrap around.
+        Req* last = nullptr;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (Req* r : waiting) {
+                const bool first = (r->slot >= prefill_cursor);
+                if ((pass == 0) != first) continue;
+                if (r->finished || r->prefill_finished) continue;
+                advance_prefill_chunk(*r);
+                last = r;
+            }
+        }
+        if (last) prefill_cursor = (last->slot + 1) % nslots;
+    }
+
+    void advance_prefill_chunk(Req& r) {
+        if (r.should_abort && r.should_abort()) {
+            mark_abort(r);
+            release_prompt_multi(r);
+            return;
+        }
+        const int remaining = r.prompt_len - r.prefill_done;
+        int n = std::min(prefill_chunk, remaining);
+        if (n > 32) n = 32;  // device forward_rows rows G*S <= 32
+        if (n <= 0) return;
+        prefill_toks_.clear();
+        prefill_pos_.clear();
+        prefill_toks_.reserve(static_cast<size_t>(n));
+        prefill_pos_.reserve(static_cast<size_t>(n));
+        for (int t = 0; t < n; ++t) {
+            prefill_toks_.push_back(r.prompt_ids[static_cast<size_t>(r.prefill_done + t)]);
+            prefill_pos_.push_back(r.prefill_done + t);
+        }
+        one_slot_.clear();
+        one_slot_.push_back(r.slot);
+        const bool want_multi = r.spec_eligible;
+        if (want_multi) multi_tmp_.resize(static_cast<size_t>(n) * static_cast<size_t>(W_));
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::vector<float>> rows =
+            ex.forward_rows(one_slot_, n, prefill_toks_, prefill_pos_, /*all_logits=*/false,
+                            want_multi ? &multi_tmp_ : nullptr);
+        const double fwd_ms = ms_since(t0);
+        if (rows.size() != 1) {
+            throw std::runtime_error("scheduler: forward_rows returned " +
+                                     std::to_string(rows.size()) + " rows for 1 group");
+        }
+        r.prefill_done += n;
+        if (want_multi) {
+            const size_t got = static_cast<size_t>(n) * static_cast<size_t>(W_);
+            r.prompt_multi.insert(r.prompt_multi.end(), multi_tmp_.begin(),
+                                  multi_tmp_.begin() + static_cast<long>(got));
+        }
+        const bool prefill_done = (r.prefill_done >= r.prompt_len);
+        if (trace) {
+            LOG_INFO("sched trace: prefill req=" + std::to_string(r.id) + " slot=" +
+                     std::to_string(r.slot) + " T=" + std::to_string(n) + " pos=" +
+                     std::to_string(r.prefill_done - n) + " done=" +
+                     std::to_string(r.prefill_done) + "/" + std::to_string(r.prompt_len) +
+                     " ms=" + std::to_string(static_cast<long long>(fwd_ms)));
+        }
+        if (!prefill_done) return;
+
+        r.prefill_finished = true;
+        if (r.should_abort && r.should_abort()) {
+            mark_abort(r);
+            release_prompt_multi(r);
+            return;
+        }
+        const int tok_id = sample_token(r, std::move(rows[0]));
+        const bool done = handle_token(r, tok_id);
+        if (done) {
+            release_prompt_multi(r);
+            return;
+        }
+        if (r.spec_eligible) {
+            // Initialize spec state only; the batched warm follows in
+            // warm_ready_specs() right after this prefill round.
+            const int P = r.prompt_len;
+            const size_t W = static_cast<size_t>(W_);
+            if (static_cast<int>(r.prompt_multi.size()) != P * static_cast<int>(W)) {
+                throw std::runtime_error("scheduler: prompt_multi size mismatch at prefill end");
+            }
+            r.spec_active = true;
+            r.spec_warmed = false;
+            r.spec_pos = P;
+            r.spec_first_token = tok_id;
+            r.spec_anchor.resize(W);
+            std::memcpy(r.spec_anchor.data(),
+                        r.prompt_multi.data() + static_cast<size_t>(P - 1) * W,
+                        W * sizeof(float));
+            if (trace) {
+                LOG_INFO("sched trace: prefill complete spec req=" + std::to_string(r.id) +
+                         " slot=" + std::to_string(r.slot) + " u=" + std::to_string(tok_id) +
+                         " pos=" + std::to_string(r.spec_pos) + " warmed=0");
+            }
+        } else {
+            r.feed_token = tok_id;
+            r.feed_pos = r.prompt_len;
+        }
+    }
+
+    // Batched MTP warm for every spec_active && !spec_warmed && !finished
+    // request: at cell position t, one mtp_cells_batch call covers all slots
+    // with prompt_len > t+1 (G <= 8, kv-only, need_outputs=false), then the
+    // accumulated prompt_multi buffers are released.
+    void warm_ready_specs() {
+        std::vector<Req*> ready;
+        ready.reserve(active.size());
+        for (auto& rp : active) {
+            Req& r = *rp;
+            if (r.finished) {
+                release_prompt_multi(r);
+                continue;
+            }
+            // Still prefilling (prompt_multi accumulating) or already warmed:
+            // never touch prompt_multi here.
+            if (!r.spec_active || r.spec_warmed) continue;
+            ready.push_back(&r);
+        }
+        if (ready.empty()) return;
+        std::sort(ready.begin(), ready.end(),
+                  [](const Req* a, const Req* b) { return a->slot < b->slot; });
+        const size_t W = static_cast<size_t>(W_);
+        int maxP = 0;
+        for (Req* r : ready) maxP = std::max(maxP, r->prompt_len);
+        const auto t0 = std::chrono::steady_clock::now();
+        int cells = 0;
+        int batches = 0;
+        int gmax = 0;
+        std::vector<Req*> grp;
+        grp.reserve(ready.size());
+        for (int t = 0; t + 1 < maxP; ++t) {
+            grp.clear();
+            for (Req* r : ready) {
+                if (t + 1 < r->prompt_len) grp.push_back(r);
+            }
+            if (grp.empty()) continue;
+            const int G = static_cast<int>(grp.size());
+            warm_slots_.clear();
+            warm_toks_.clear();
+            warm_pos_.clear();
+            warm_multi_.resize(static_cast<size_t>(G) * W);
+            for (int g = 0; g < G; ++g) {
+                Req* r = grp[static_cast<size_t>(g)];
+                std::memcpy(warm_multi_.data() + static_cast<size_t>(g) * W,
+                            r->prompt_multi.data() + static_cast<size_t>(t) * W,
+                            W * sizeof(float));
+                warm_slots_.push_back(r->slot);
+                warm_toks_.push_back(r->prompt_ids[static_cast<size_t>(t) + 1]);
+                warm_pos_.push_back(t);
+            }
+            ex.mtp_cells_batch(warm_slots_, warm_multi_.data(), warm_toks_.data(),
+                               warm_pos_.data(), warm_sh_, warm_mo_, nullptr,
+                               /*need_outputs=*/false);
+            cells += G;
+            ++batches;
+            gmax = std::max(gmax, G);
+        }
+        const double warm_ms = ms_since(t0);
+        std::string slot_list;
+        for (size_t i = 0; i < ready.size(); ++i) {
+            if (i) slot_list += ",";
+            slot_list += std::to_string(ready[i]->slot);
+        }
+        for (Req* r : ready) {
+            r->spec_warmed = true;
+            release_prompt_multi(*r);
+        }
+        if (trace) {
+            LOG_INFO("sched trace: warm batch slots=[" + slot_list + "] maxP=" +
+                     std::to_string(maxP) + " cells=" + std::to_string(cells) + " batches=" +
+                     std::to_string(batches) + " Gmax=" + std::to_string(gmax) + " ms=" +
+                     std::to_string(static_cast<long long>(warm_ms)));
+        }
+    }
+
+    // --- plain decode (non-spec requests) -----------------------------------
+    void process_plain_row(Req& r, std::vector<float> logits) {
+        if (r.should_abort && r.should_abort()) {
+            mark_abort(r);
+            return;
+        }
+        const int tok_id = sample_token(r, std::move(logits));
+        const bool done = handle_token(r, tok_id);
+        if (!done) {
+            r.feed_token = tok_id;
+            r.feed_pos += 1;
+        }
+    }
+
+    static bool active_slots_packed_arrays(const std::vector<int>& slots) {
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i] != static_cast<int>(i)) return false;
+        }
+        return true;
+    }
+
+    void plain_decode_step() {
+        // Every active slot (prefilling, plain-decoding, spec-decoding or
+        // finished-but-not-yet-reaped) is busy. Synthetic width-8 padding must
+        // never reset or feed a slot owned by another request: a prefilling
+        // request on a tail slot would otherwise lose its GDN/conv/PLE state
+        // and keep prefilling at stale positions (T-42 deterministic bug).
+        std::vector<char> busy(static_cast<size_t>(nslots), 0);
+        for (auto& rp : active) {
+            if (rp->slot >= 0 && rp->slot < nslots) busy[static_cast<size_t>(rp->slot)] = 1;
+        }
+        std::vector<std::pair<int, Req*>> pairs;
+        for (auto& rp : active) {
+            Req& r = *rp;
+            if (r.finished || !r.prefill_finished || r.spec_active) continue;
+            if (r.feed_token < 0) continue;
+            if (r.should_abort && r.should_abort()) {
+                mark_abort(r);
+                continue;
+            }
+            // Same conservative decode boundary as the spec path
+            // (r.spec_pos + 1 >= max_seq_): finish cleanly with
+            // finish_reason=length instead of letting the device throw
+            // "sequence exceeds max_seq_len" and fail_all() every other
+            // active/pending request.
+            if (r.feed_pos + 1 >= max_seq_) {
+                mark_length(r);
+                continue;
+            }
+            pairs.emplace_back(r.slot, &r);
+        }
+        if (pairs.empty()) return;
+        std::sort(pairs.begin(), pairs.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        // Single plain request on slot 0: legacy slot-0 forward_ex (hits the
+        // T=1 ACLGraph when the bucket exists, e.g. --spec-k 0 / PROTO_SCHED).
+        if (pairs.size() == 1 && pairs[0].first == 0) {
+            Req& r = *pairs[0].second;
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<float> logits =
+                ex.forward_ex({r.feed_token}, r.feed_pos, /*all_logits=*/false, nullptr, false);
+            if (trace) {
+                LOG_INFO("sched trace: plain slot=0 B=1 pos=" + std::to_string(r.feed_pos) +
+                         " ms=" + std::to_string(static_cast<long long>(ms_since(t0))));
+            }
+            process_plain_row(r, std::move(logits));
+            return;
+        }
+
+        std::vector<int> slots, toks, poss;
+        std::vector<Req*> reqs;
+        slots.reserve(pairs.size());
+        toks.reserve(pairs.size());
+        poss.reserve(pairs.size());
+        reqs.reserve(pairs.size());
+        for (auto& pr : pairs) {
+            Req& r = *pr.second;
+            slots.push_back(pr.first);
+            toks.push_back(r.feed_token);
+            poss.push_back(r.feed_pos);
+            reqs.push_back(&r);
+        }
+        const size_t real_b = reqs.size();
+
+        // Width-N plain batch ACLGraph (bucket 8) is used when the slot set is
+        // the packed prefix 0..real_b-1 and either real_b == batch_width (full
+        // width, identity batch graph) or real_b < batch_width with EVERY tail
+        // slot free (synthetic dummy padding; all-or-nothing, a busy tail slot
+        // owned by another request is never touched). Everything else uses the
+        // row-batched eager forward_rows fallback below.
+        const bool packed_real = active_slots_packed_arrays(slots);
+        bool use_batch_graph = false;
+        bool padded = false;
+        if (batch_width > 0 && !pair_graph_ && packed_real) {
+            if (static_cast<int>(real_b) == batch_width) {
+                use_batch_graph = true;
+            } else if (static_cast<int>(real_b) >= 2) {
+                bool tail_free = true;
+                for (int s = static_cast<int>(real_b); s < batch_width; ++s) {
+                    if (busy[static_cast<size_t>(s)]) {
+                        tail_free = false;
+                        break;
+                    }
+                }
+                if (tail_free) {
+                    for (int s = static_cast<int>(real_b); s < batch_width; ++s) {
+                        const size_t si = static_cast<size_t>(s);
+                        if (!dummy_active[si] || dummy_pos[si] + 1 >= dummy_cap_) {
+                            reset_slot_device(s);
+                            dummy_active[si] = 1;
+                            dummy_pos[si] = 0;
+                        }
+                        slots.push_back(s);
+                        toks.push_back(0);
+                        poss.push_back(dummy_pos[si]);
+                    }
+                    padded = true;
+                    use_batch_graph = true;
+                }
+            }
+        }
+        const auto tb0 = std::chrono::steady_clock::now();
+        if (use_batch_graph) {
+            // Width-N plain batch ACLGraph: identity slots 0..N-1 (full width,
+            // or real slots 0..real_b-1 padded with free dummies to N).
+            auto rows = ex.step_batch(slots, toks, poss, /*all_logits=*/true);
+            if (rows.size() != slots.size()) {
+                throw std::runtime_error("scheduler: step_batch returned wrong row count (" +
+                                         std::to_string(rows.size()) + " vs " +
+                                         std::to_string(slots.size()) + ")");
+            }
+            if (padded) {
+                for (int s = static_cast<int>(real_b); s < batch_width; ++s) {
+                    dummy_pos[static_cast<size_t>(s)] += 1;
+                }
+            }
+            if (trace) {
+                LOG_INFO("sched trace: plain B=" + std::to_string(real_b) +
+                         (padded ? (" pad=" + std::to_string(slots.size()))
+                                 : (" graph=" + std::to_string(slots.size()))) +
+                         " slots=[" + join_ints(slots, slots.size()) + "] ms=" +
+                         std::to_string(static_cast<long long>(ms_since(tb0))));
+            }
+            for (size_t i = 0; i < real_b; ++i) {
+                process_plain_row(*reqs[i], std::move(rows[i]));
+            }
+            return;
+        }
+        // Fallback (tail slots busy / slots not packed / pair-4 verify graph
+        // mode where the width-8 plain graph is disabled): row-batched eager
+        // dynamic-slot forward_rows (G = real_b <= 8, steps = 1, all rows'
+        // logits) instead of the legacy eager step_batch _B body. Same host
+        // slot_seq_ids/len bookkeeping (truncate/pad to pos then append token,
+        // slot_seq_len = pos+1); bitwise-equal logits.
+        auto rows = ex.forward_rows(slots, 1, toks, poss, /*all_logits=*/true, nullptr);
+        if (rows.size() != slots.size()) {
+            throw std::runtime_error("scheduler: forward_rows returned wrong row count (" +
+                                     std::to_string(rows.size()) + " vs " +
+                                     std::to_string(slots.size()) + ")");
+        }
+        if (trace) {
+            LOG_INFO("sched trace: plain B=" + std::to_string(real_b) + " fallback=rows slots=[" +
+                     join_ints(slots, slots.size()) + "] ms=" +
+                     std::to_string(static_cast<long long>(ms_since(tb0))));
+        }
+        for (size_t i = 0; i < real_b; ++i) {
+            process_plain_row(*reqs[i], std::move(rows[i]));
+        }
+    }
+
+    // --- spec waves (pair-4 verify, Phase 8-C) ------------------------------
+    // Phase A: one batched MTP draft across every real slot of every wave of
+    // this iteration (G_total <= 8, e.g. 1 call for c=5..8 instead of one per
+    // wave). Phase B: per-wave verify (pair-4 padded with dummies) + greedy
+    // accept/commit + rollback_verify_keep + state update; accepted slots only
+    // record paste candidates. Phase C: one kv-only mtp_cells_batch paste for
+    // all accepted slots of the iteration.
+    void process_spec_waves() {
+        std::vector<char> busy(static_cast<size_t>(nslots), 0);
+        std::vector<char> used_dummy(static_cast<size_t>(nslots), 0);
+        for (auto& rp : active) {
+            if (rp->slot >= 0 && rp->slot < nslots) busy[static_cast<size_t>(rp->slot)] = 1;
+        }
+        std::vector<Req*>& ready = wave_ready_;
+        ready.clear();
+        for (auto& rp : active) {
+            Req& r = *rp;
+            if (r.finished || !r.prefill_finished || !r.spec_active || !r.spec_warmed) continue;
+            ready.push_back(&r);
+        }
+        if (ready.empty()) return;
+        std::sort(ready.begin(), ready.end(),
+                  [](const Req* a, const Req* b) { return a->slot < b->slot; });
+
+        // Wave membership (up to 4 real slots per wave) for this iteration.
+        all_real_.clear();
+        batch_wave_ends_.clear();
+        size_t idx = 0;
+        while (idx < ready.size()) {
+            const int before = static_cast<int>(all_real_.size());
+            while (idx < ready.size() && static_cast<int>(all_real_.size()) - before < 4) {
+                Req* r = ready[idx++];
+                if (r->finished || !r->spec_active) continue;
+                if (r->should_abort && r->should_abort()) {
+                    mark_abort(*r);
+                    continue;
+                }
+                if (r->spec_pos + 1 >= max_seq_) {
+                    mark_length(*r);
+                    continue;
+                }
+                all_real_.push_back(r);
+            }
+            if (static_cast<int>(all_real_.size()) - before == 0) break;
+            batch_wave_ends_.push_back(static_cast<int>(all_real_.size()));
+        }
+        if (all_real_.empty()) return;
+        const int G_total = static_cast<int>(all_real_.size());
+        batch_gtotal_ = G_total;
+        const int nwaves = static_cast<int>(batch_wave_ends_.size());
+        const size_t W = static_cast<size_t>(W_);
+        const size_t H = static_cast<size_t>(H_);
+        const size_t V = static_cast<size_t>(vocab_);
+
+        // ---- Phase A: cross-wave batched draft (G_total <= 8) -------------
+        bool simple_all = true;
+        for (int i = 0; i < G_total; ++i) {
+            if (!simple_greedy(*all_real_[static_cast<size_t>(i)])) {
+                simple_all = false;
+                break;
+            }
+        }
+        batch_slots_.clear();
+        batch_cell_pos_.clear();
+        batch_cell_tok_.clear();
+        batch_anchors_.resize(static_cast<size_t>(G_total) * W);
+        for (int i = 0; i < G_total; ++i) {
+            Req& r = *all_real_[static_cast<size_t>(i)];
+            if (r.spec_anchor.size() != W) {
+                throw std::runtime_error("scheduler: spec_anchor size mismatch");
+            }
+            batch_slots_.push_back(r.slot);
+            std::memcpy(batch_anchors_.data() + static_cast<size_t>(i) * W,
+                        r.spec_anchor.data(), W * sizeof(float));
+            batch_cell_pos_.push_back(r.spec_pos - 1);
+            batch_cell_tok_.push_back(r.spec_first_token);
+            r.spec_draft_row = i;
+        }
+        const auto td0 = std::chrono::steady_clock::now();
+        if (simple_all) {
+            draft_sample_.resize(static_cast<size_t>(G_total) * H);
+            draft_multi_.resize(static_cast<size_t>(G_total) * W);
+            draft_argmax_.resize(static_cast<size_t>(G_total));
+            ex.mtp_cells_batch_argmax(batch_slots_, batch_anchors_.data(),
+                                      batch_cell_tok_.data(), batch_cell_pos_.data(),
+                                      draft_sample_, draft_multi_, draft_argmax_);
+            for (int i = 0; i < G_total; ++i) {
+                const int d = draft_argmax_[static_cast<size_t>(i)];
+                all_real_[static_cast<size_t>(i)]->spec_draft = d;
+            }
+        } else {
+            draft_sample_.resize(static_cast<size_t>(G_total) * H);
+            draft_multi_.resize(static_cast<size_t>(G_total) * W);
+            draft_logits_.resize(static_cast<size_t>(G_total) * V);
+            ex.mtp_cells_batch(batch_slots_, batch_anchors_.data(), batch_cell_tok_.data(),
+                               batch_cell_pos_.data(), draft_sample_, draft_multi_,
+                               &draft_logits_, /*need_outputs=*/true);
+            for (int i = 0; i < G_total; ++i) {
+                Req& r = *all_real_[static_cast<size_t>(i)];
+                r.spec_draft = sample_row(r, draft_logits_.data() + static_cast<size_t>(i) * V,
+                                          r.generated);
+            }
+        }
+        const double draft_ms = ms_since(td0);
+        if (trace) {
+            LOG_INFO("sched trace: draft batch G=" + std::to_string(G_total) + " waves=" +
+                     std::to_string(nwaves) + " simple=" +
+                     std::to_string(simple_all ? 1 : 0) + " slots=[" +
+                     join_ints(batch_slots_, batch_slots_.size()) + "] ms=" +
+                     std::to_string(static_cast<long long>(draft_ms)));
+        }
+
+        // ---- Phase B: per-wave verify + commit + rollback + update --------
+        paste_slots_.clear();
+        paste_toks_.clear();
+        paste_cells_.clear();
+        paste_mprev_.clear();
+        int w_begin = 0;
+        for (int wi = 0; wi < nwaves; ++wi) {
+            const int w_end = batch_wave_ends_[static_cast<size_t>(wi)];
+            run_spec_verify_wave(w_begin, w_end, wi, nwaves, busy, used_dummy);
+            w_begin = w_end;
+        }
+
+        // ---- Phase C: cross-wave batched paste (accepted && !done) --------
+        double paste_ms = 0.0;
+        if (!paste_slots_.empty()) {
+            const auto tp0 = std::chrono::steady_clock::now();
+            ex.mtp_cells_batch(paste_slots_, paste_mprev_.data(), paste_toks_.data(),
+                               paste_cells_.data(), paste_sh_, paste_mo_, nullptr,
+                               /*need_outputs=*/false);
+            paste_ms = ms_since(tp0);
+        }
+        if (trace) {
+            LOG_INFO("sched trace: paste batch G=" + std::to_string(paste_slots_.size()) +
+                     " slots=[" + join_ints(paste_slots_, paste_slots_.size()) + "] ms=" +
+                     std::to_string(static_cast<long long>(paste_ms)));
+        }
+    }
+
+    void run_spec_verify_wave(const int w_begin, const int w_end, const int wave_idx,
+                              const int nwaves, const std::vector<char>& busy,
+                              std::vector<char>& used_dummy) {
+        const size_t W = static_cast<size_t>(W_);
+        const size_t V = static_cast<size_t>(vocab_);
+        const auto tw0 = std::chrono::steady_clock::now();
+        std::vector<Req*>& wr = wave_reqs_;
+        wr.clear();
+        for (int i = w_begin; i < w_end; ++i) {
+            Req* r = all_real_[static_cast<size_t>(i)];
+            if (r->finished || !r->spec_active) continue;
+            if (r->should_abort && r->should_abort()) {
+                mark_abort(*r);
+                continue;
+            }
+            if (r->spec_pos + 1 >= max_seq_) {
+                mark_length(*r);
+                continue;
+            }
+            wr.push_back(r);
+        }
+        const int G_real = static_cast<int>(wr.size());
+        if (G_real == 0) return;
+
+        // Per-wave fast-path predicate: every real slot's Sampler is a pure
+        // argmax (temperature <= 0 && repeat_penalty == 1).
+        bool use_argmax = true;
+        for (int g = 0; g < G_real; ++g) {
+            if (!simple_greedy(*wr[static_cast<size_t>(g)])) {
+                use_argmax = false;
+                break;
+            }
+        }
+        wave_drafts_.clear();
+        wave_acc_.clear();
+        wave_corr_.clear();
+        for (int g = 0; g < G_real; ++g) {
+            wave_drafts_.push_back(wr[static_cast<size_t>(g)]->spec_draft);
+            wave_acc_.push_back(0);
+            wave_corr_.push_back(-1);
+        }
+
+        // Pad to 4 groups with dummy slots (distinct from every active slot
+        // and from dummies used by earlier waves in this iteration).
+        std::vector<int>& dslots = wave_dslots_;
+        dslots.clear();
+        for (int s = 0; s < nslots && static_cast<int>(dslots.size()) < 4 - G_real; ++s) {
+            const size_t si = static_cast<size_t>(s);
+            if (busy[si] || used_dummy[si]) continue;
+            dslots.push_back(s);
+            used_dummy[si] = 1;
+        }
+        const int G4 = G_real + static_cast<int>(dslots.size());
+
+        wave_slots_.clear();
+        wave_tokens_.clear();
+        wave_positions_.clear();
+        for (int g = 0; g < G_real; ++g) {
+            Req& r = *wr[static_cast<size_t>(g)];
+            wave_slots_.push_back(r.slot);
+            wave_tokens_.push_back(r.spec_first_token);
+            wave_tokens_.push_back(wave_drafts_[static_cast<size_t>(g)]);
+            wave_positions_.push_back(r.spec_pos);
+            wave_positions_.push_back(r.spec_pos + 1);
+        }
+        for (int s : dslots) {
+            const size_t si = static_cast<size_t>(s);
+            if (!dummy_active[si] || dummy_pos[si] + 2 >= dummy_cap_) {
+                reset_slot_device(s);
+                dummy_active[si] = 1;
+                dummy_pos[si] = 0;
+                if (trace) LOG_INFO("sched trace: dummy reset slot=" + std::to_string(s));
+            }
+            const int dp = dummy_pos[si];
+            wave_slots_.push_back(s);
+            wave_tokens_.push_back(0);
+            wave_tokens_.push_back(0);
+            wave_positions_.push_back(dp);
+            wave_positions_.push_back(dp + 1);
+        }
+        if (G4 < 4 && trace) {
+            // Normal during drain when fewer than 4 real slots remain and no
+            // free physical slot is available for dummy padding: verify runs
+            // the (bitwise-identical) eager pair path for this wave.
+            LOG_INFO("sched trace: wave padded to " + std::to_string(G4) +
+                     " slots (<4, no free dummy); verify runs eager");
+        }
+
+        // Verify: 4 groups x 2 tokens (pair-4 dynamic-slot graph when G4==4).
+        const auto tv0 = std::chrono::steady_clock::now();
+        wave_multi_.resize(static_cast<size_t>(2 * G4) * W);
+        if (use_argmax) {
+            wave_argmax_.resize(static_cast<size_t>(2 * G4));
+            ex.verify_pairs_step_argmax(wave_slots_, wave_tokens_, wave_positions_, wave_argmax_,
+                                        &wave_multi_);
+        } else {
+            wave_logits_.resize(static_cast<size_t>(2 * G4) * V);
+            ex.verify_pairs_step(wave_slots_, wave_tokens_, wave_positions_, wave_logits_,
+                                 &wave_multi_);
+        }
+        const double verify_ms = ms_since(tv0);
+
+        // Greedy accept + commit (mirrors Engine run_loop_spec_impl K=1).
+        wave_keep_.resize(static_cast<size_t>(G4));
+        std::fill(wave_keep_.begin(), wave_keep_.end(), 2);  // dummies always keep=2
+        for (int g = 0; g < G_real; ++g) {
+            Req& r = *wr[static_cast<size_t>(g)];
+            const int d = wave_drafts_[static_cast<size_t>(g)];
+            int target0;
+            int correction;
+            bool acc;
+            if (use_argmax) {
+                target0 = wave_argmax_[static_cast<size_t>(2 * g)];
+                acc = (target0 == d);
+                correction = acc ? wave_argmax_[static_cast<size_t>(2 * g + 1)] : target0;
+            } else {
+                // repeat_penalty != 1: full logits + Sampler (history-aware).
+                const float* row0 = wave_logits_.data() + static_cast<size_t>(2 * g) * V;
+                const float* row1 = row0 + V;
+                target0 = sample_row(r, row0, r.generated);
+                acc = (target0 == d);
+                correction = target0;
+                if (acc) {
+                    hist_buf_.clear();
+                    hist_buf_.insert(hist_buf_.end(), r.generated.begin(), r.generated.end());
+                    hist_buf_.push_back(d);
+                    correction = sample_row(r, row1, hist_buf_);
+                }
+            }
+            wave_acc_[static_cast<size_t>(g)] = acc ? 1 : 0;
+            wave_corr_[static_cast<size_t>(g)] = correction;
+            wave_keep_[static_cast<size_t>(g)] = acc ? 2 : 1;
+            bool stop = false;
+            if (acc) stop = spec_commit_token(r, d);
+            if (!stop) stop = spec_commit_token(r, correction);
+            (void)stop;
+        }
+
+        // Rollback right after verify (host token commits already applied).
+        const auto tr0 = std::chrono::steady_clock::now();
+        ex.rollback_verify_keep(wave_keep_);
+        const double rb_ms = ms_since(tr0);
+
+        // State update for unfinished real slots; accepted slots only record
+        // paste candidates (Phase C batches them).
+        wave_old_pos_.resize(static_cast<size_t>(G_real));
+        for (int g = 0; g < G_real; ++g) {
+            Req& r = *wr[static_cast<size_t>(g)];
+            wave_old_pos_[static_cast<size_t>(g)] = r.spec_pos;
+            if (r.finished) continue;
+            const int acc = wave_acc_[static_cast<size_t>(g)];
+            const int mrow = 2 * g + acc;
+            r.spec_anchor.assign(wave_multi_.begin() + static_cast<size_t>(mrow) * W,
+                                 wave_multi_.begin() + static_cast<size_t>(mrow + 1) * W);
+            r.spec_first_token = wave_corr_[static_cast<size_t>(g)];
+            const int old_pos = r.spec_pos;
+            r.spec_pos = old_pos + acc + 1;
+            if (acc) {
+                const int drow = r.spec_draft_row;
+                if (drow < 0 || drow >= batch_gtotal_) {
+                    throw std::runtime_error("scheduler: bad spec_draft_row");
+                }
+                paste_slots_.push_back(r.slot);
+                paste_toks_.push_back(wave_drafts_[static_cast<size_t>(g)]);
+                paste_cells_.push_back(old_pos);  // cell at old spec_pos (u <- d handoff)
+                const float* mp = draft_multi_.data() + static_cast<size_t>(drow) * W;
+                paste_mprev_.insert(paste_mprev_.end(), mp, mp + W);
+            }
+        }
+        for (int s : dslots) dummy_pos[static_cast<size_t>(s)] += 2;
+
+        if (trace) {
+            LOG_INFO("sched trace: wave slots=[" + join_ints(wave_slots_, wave_slots_.size()) +
+                     "] drafts=[" + join_ints(wave_drafts_, wave_drafts_.size()) +
+                     "] accepted=[" + join_ints(wave_acc_, wave_acc_.size()) + "] keep=[" +
+                     join_ints(wave_keep_, static_cast<size_t>(G4)) + "] pos=[" +
+                     join_ints(wave_old_pos_, wave_old_pos_.size()) + "] real=" +
+                     std::to_string(G_real) + " dummies=" + std::to_string(dslots.size()) +
+                     " simple=" + std::to_string(use_argmax ? 1 : 0) + " wave=" +
+                     std::to_string(wave_idx) + "/" + std::to_string(nwaves) +
+                     " verify_ms=" + std::to_string(static_cast<long long>(verify_ms)) +
+                     " rb_ms=" + std::to_string(static_cast<long long>(rb_ms)) +
+                     " total_ms=" + std::to_string(static_cast<long long>(ms_since(tw0))));
+        }
+    }
+
+    // --- c=1 single-slot T=2 fast path (legacy slot-0 API) ------------------
+    void spec_single_fast_path(Req& r) {
+        const size_t W = static_cast<size_t>(W_);
+        const size_t V = static_cast<size_t>(vocab_);
+        const auto tw0 = std::chrono::steady_clock::now();
+        const int old_pos = r.spec_pos;
+
+        // Draft cell on slot 0 (legacy mtp_layer + head_logits), persistent out.
+        const auto td0 = std::chrono::steady_clock::now();
+        ex.mtp_layer(r.spec_anchor.data(), &r.spec_first_token, 1, r.spec_pos - 1, fast_sh_,
+                     fast_multi_);
+        ex.head_logits(fast_sh_.data(), 1, fast_logits_);
+        const int d = sample_row(r, fast_logits_.data(), r.generated);
+        r.spec_draft = d;
+        const double draft_ms = ms_since(td0);
+
+        // Verify [u, d] through the slot-0 T=2 graph (record_checkpoints=true).
+        const std::vector<int> ids = {r.spec_first_token, d};
+        const auto tv0 = std::chrono::steady_clock::now();
+        std::vector<float> logits = ex.forward_ex(ids, r.spec_pos, /*all_logits=*/true,
+                                                  &fast_vmulti_, /*record_checkpoints=*/true);
+        const double verify_ms = ms_since(tv0);
+        if (logits.size() != 2 * V || fast_vmulti_.size() < 2 * W) {
+            throw std::runtime_error("scheduler: fast verify output size mismatch");
+        }
+
+        const int target0 = sample_row(r, logits.data(), r.generated);
+        const bool acc = (target0 == d);
+        int correction = target0;
+        if (acc) {
+            hist_buf_.clear();
+            hist_buf_.insert(hist_buf_.end(), r.generated.begin(), r.generated.end());
+            hist_buf_.push_back(d);
+            correction = sample_row(r, logits.data() + V, hist_buf_);
+        }
+        bool stop = false;
+        if (acc) stop = spec_commit_token(r, d);
+        if (!stop) stop = spec_commit_token(r, correction);
+
+        const auto tr0 = std::chrono::steady_clock::now();
+        ex.rollback_after_verify(r.spec_pos, acc ? 2 : 1);
+        const double rb_ms = ms_since(tr0);
+
+        double paste_ms = 0.0;
+        if (!r.finished) {
+            const int mrow = acc ? 1 : 0;
+            r.spec_anchor.assign(fast_vmulti_.begin() + static_cast<size_t>(mrow) * W,
+                                 fast_vmulti_.begin() + static_cast<size_t>(mrow + 1) * W);
+            r.spec_first_token = correction;
+            r.spec_pos = old_pos + (acc ? 1 : 0) + 1;
+            if (acc) {
+                const auto tp0 = std::chrono::steady_clock::now();
+                int tok = d;
+                int cp = old_pos;  // SpecRunner: pos_ + K - 1 with K=1
+                ex.mtp_layer(fast_multi_.data(), &tok, 1, cp, paste_sh_, paste_mo_);
+                paste_ms = ms_since(tp0);
+            }
+        }
+        if (trace) {
+            LOG_INFO("sched trace: wave slots=[0] drafts=[" + std::to_string(d) +
+                     "] accepted=[" + std::to_string(acc ? 1 : 0) + "] keep=[" +
+                     std::to_string(acc ? 2 : 1) + "] pos=[" + std::to_string(old_pos) +
+                     "] real=1 fast=1 simple=1 draft_ms=" +
+                     std::to_string(static_cast<long long>(draft_ms)) + " verify_ms=" +
+                     std::to_string(static_cast<long long>(verify_ms)) + " rb_ms=" +
+                     std::to_string(static_cast<long long>(rb_ms)) + " paste_ms=" +
+                     std::to_string(static_cast<long long>(paste_ms)) + " total_ms=" +
+                     std::to_string(static_cast<long long>(ms_since(tw0))));
+        }
+    }
+
+    void reap_finished() {
+        for (auto it = active.begin(); it != active.end();) {
+            Req& r = **it;
+            if (!r.finished) {
+                ++it;
+                continue;
+            }
+            release_prompt_multi(r);
+            try {
+                r.promise.set_value(make_result(r));
+            } catch (...) {
+            }
+            if (r.slot >= 0) {
+                free_slots.push_back(r.slot);
+                std::sort(free_slots.begin(), free_slots.end());
+            }
+            it = active.erase(it);
+        }
+    }
+
+    void fail_all(const std::string& msg) {
+        auto eptr = std::make_exception_ptr(std::runtime_error(msg));
+        for (auto& r : active) {
+            if (r->finished) continue;
+            r->finished = true;
+            try {
+                r->promise.set_exception(eptr);
+            } catch (...) {
+            }
+        }
+        active.clear();
+        std::deque<std::shared_ptr<Req>> pend;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            pend.swap(pending);
+        }
+        for (auto& r : pend) {
+            r->finished = true;
+            try {
+                r->promise.set_exception(eptr);
+            } catch (...) {
+            }
+        }
+        free_slots.clear();
+        for (int s = 0; s < nslots; ++s) free_slots.push_back(s);
+        std::fill(dummy_active.begin(), dummy_active.end(), 0);
+        std::fill(dummy_pos.begin(), dummy_pos.end(), 0);
+    }
+};
+
+// ===========================================================================
+// Scheduler
+// ===========================================================================
+
+Scheduler::Scheduler(models::DeviceQwen4Executor& ex, const BpeTokenizer& tokenizer,
+                     int spec_tokens, uint32_t master_seed,
+                     std::function<uint32_t(const SamplingParams&)> seed_fn)
+    : impl_(std::make_unique<Impl>(ex, tokenizer, spec_tokens, master_seed, std::move(seed_fn))) {
+    impl_->start();
+}
+
+Scheduler::~Scheduler() {
+    if (impl_) impl_->stop();
+}
+
+GenerateResult Scheduler::run(std::vector<int> prompt_ids, const SamplingParams& params,
+                              const std::function<void(const std::string&)>& on_token,
+                              const std::function<bool()>& should_abort) {
+    return impl_->run(std::move(prompt_ids), params, on_token, should_abort);
+}
+
+int Scheduler::slot_capacity() const { return impl_->nslots; }
+
+void Scheduler::stop() {
+    if (impl_) impl_->stop();
+}
+
+}  // namespace proto::runtime
