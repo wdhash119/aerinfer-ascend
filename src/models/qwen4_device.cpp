@@ -70,6 +70,9 @@ thread_local uint64_t g_op_launches = 0;
 #define op_sigmoid_v(...) (++g_op_launches, ::proto::device::ascend::op_sigmoid_v(__VA_ARGS__))
 #define op_silu_v(...) (++g_op_launches, ::proto::device::ascend::op_silu_v(__VA_ARGS__))
 #define op_recurrent_gdn_v310(...) (++g_op_launches, ::proto::device::ascend::op_recurrent_gdn_v310(__VA_ARGS__))
+#define op_chunk_gdn_wy_v310(...) (++g_op_launches, ::proto::device::ascend::op_chunk_gdn_wy_v310(__VA_ARGS__))
+#define op_chunk_gdn_fwd_h_v310(...) (++g_op_launches, ::proto::device::ascend::op_chunk_gdn_fwd_h_v310(__VA_ARGS__))
+#define op_chunk_gdn_fwd_o_v310(...) (++g_op_launches, ::proto::device::ascend::op_chunk_gdn_fwd_o_v310(__VA_ARGS__))
 #define op_reduce_sum(...) (++g_op_launches, ::proto::device::ascend::op_reduce_sum(__VA_ARGS__))
 #define op_rmsnorm(...) (++g_op_launches, ::proto::device::ascend::op_rmsnorm(__VA_ARGS__))
 #define op_scatter_nd_update_fp16(...) (++g_op_launches, ::proto::device::ascend::op_scatter_nd_update_fp16(__VA_ARGS__))
@@ -454,6 +457,11 @@ struct RankState {
     // Phase 5B batched GDN scratch: contiguous [T, C] conv input and per-token
     // compact q/k/v/z rows ([T, kd_l]/[T, vd_l]).
     DevMem gdn_conv_in, gdn_bq, gdn_bk, gdn_bv, gdn_bz;
+    // Chunked WY GDN Cube prefill scratch (lazily allocated when PROTO_GDN_WY_PREFILL=1)
+    DevMem gdn_wy_qk, gdn_wy_kk, gdn_wy_wk, gdn_wy_uk, gdn_wy_gk;
+    DevMem gdn_wy_h, gdn_wy_vnew, gdn_wy_o, gdn_wy_s0, gdn_wy_sf, gdn_wy_st16;
+    int gdn_wy_cap_t = 0;
+    int wy_slot0 = 0;
     DevMem gate_a_f32, gate_b_f32, gate_c_f32, gate_d_f32, gate_beta_f16;
     DevMem y_send, y_recv;
     DevMem qkv_out, q_norm_b, q_rope_b, k_norm_b, k_rope_b;
@@ -5862,7 +5870,113 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                 nullptr, rs.gdn_o_out.ptr(), G, nk_l, nv_l, dh, rs.slots, G, inv_sqrt_dh))
             return fail(rs, "recurrent_gdn_v310 rows S1");
     } else if (!alt_mode && kGdnPrefillChunkRows > 1 && G == 1) {
-        // Phase 15B: chunked multi-token GDN recurrent for G=1 prefill (up to 8 tokens/launch).
+        static const bool kGdnWyPrefill = []() {
+            const char* e = std::getenv("PROTO_GDN_WY_PREFILL");
+            return !(e && e[0] == '0');
+        }();
+        bool wy_done = false;
+        if (kGdnWyPrefill && steps >= 64 && CustomOps310::instance().has_gdn_wy_v310()) {
+            constexpr int64_t kWyChunk = 64;
+            const int64_t n_full = steps / kWyChunk;
+            const int64_t T_wy = n_full * kWyChunk;
+            const int64_t cap_need = std::max<int64_t>(T_wy, kMaxBatch);
+            bool buf_ok = true;
+            if (rs.gdn_wy_cap_t < cap_need) {
+                const int64_t max_chunks = (cap_need + kWyChunk - 1) / kWyChunk;
+                const size_t s_elems = static_cast<size_t>(nv_l) * dh * dh;
+                rs.gdn_wy_qk.free();
+                rs.gdn_wy_kk.free();
+                rs.gdn_wy_wk.free();
+                rs.gdn_wy_uk.free();
+                rs.gdn_wy_gk.free();
+                rs.gdn_wy_h.free();
+                rs.gdn_wy_vnew.free();
+                rs.gdn_wy_o.free();
+                rs.gdn_wy_s0.free();
+                rs.gdn_wy_sf.free();
+                rs.gdn_wy_st16.free();
+                buf_ok = rs.gdn_wy_qk.alloc(static_cast<size_t>(cap_need) * kd_l * 2u) &&
+                         rs.gdn_wy_kk.alloc(static_cast<size_t>(cap_need) * kd_l * 2u) &&
+                         rs.gdn_wy_wk.alloc(static_cast<size_t>(cap_need) * vd_l * 2u) &&
+                         rs.gdn_wy_uk.alloc(static_cast<size_t>(cap_need) * vd_l * 2u) &&
+                         rs.gdn_wy_gk.alloc(static_cast<size_t>(cap_need) * nv_l * 4u) &&
+                         rs.gdn_wy_h.alloc(static_cast<size_t>(max_chunks) * s_elems * 2u) &&
+                         rs.gdn_wy_vnew.alloc(static_cast<size_t>(cap_need) * vd_l * 2u) &&
+                         rs.gdn_wy_o.alloc(static_cast<size_t>(cap_need) * vd_l * 2u) &&
+                         rs.gdn_wy_s0.alloc(s_elems * 4u) &&
+                         rs.gdn_wy_sf.alloc(s_elems * 4u) &&
+                         rs.gdn_wy_st16.alloc(s_elems * 2u);
+                if (buf_ok) rs.gdn_wy_cap_t = static_cast<int>(cap_need);
+            }
+            if (buf_ok) {
+                const int64_t slot0 = std::max(0, std::min(rs.slots - 1, rs.wy_slot0));
+                const int64_t s_elems = static_cast<int64_t>(nv_l) * dh * dh;
+                void* s_ptr = off16(rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                                    slot0 * s_elems);
+                if (!op_muls_v(st, ws,
+                               nd_strided(s_ptr, {nv_l, dh, dh}, {dh * dh, 1, dh},
+                                          {nv_l, dh, dh}, 0),
+                               1.0f, nd_dense(rs.gdn_wy_st16.ptr(), {nv_l, dh, dh}),
+                               ACL_FLOAT16) ||
+                    !op_cast_v(st, ws, nd_dense(rs.gdn_wy_st16.ptr(), {nv_l, dh, dh}),
+                               ACL_FLOAT16, nd_dense(rs.gdn_wy_s0.ptr(), {nv_l, dh, dh}),
+                               ACL_FLOAT))
+                    return fail(rs, "gdn wy init state prep");
+                if (!op_chunk_gdn_wy_v310(st, ws, rs.gdn_l2q.ptr(), rs.gdn_l2k.ptr(),
+                                          rs.gdn_bv.ptr(), rs.gate_d_f32.ptr(),
+                                          rs.gate_beta_f16.ptr(), rs.gdn_wy_qk.ptr(),
+                                          rs.gdn_wy_kk.ptr(), rs.gdn_wy_wk.ptr(),
+                                          rs.gdn_wy_uk.ptr(), rs.gdn_wy_gk.ptr(),
+                                          1, T_wy, nk_l, nv_l, dh, kWyChunk))
+                    return fail(rs, "chunk_gdn_wy_v310");
+                if (!op_chunk_gdn_fwd_h_v310(st, ws, rs.gdn_wy_kk.ptr(), rs.gdn_wy_wk.ptr(),
+                                             rs.gdn_wy_uk.ptr(), rs.gdn_wy_gk.ptr(),
+                                             rs.gdn_wy_s0.ptr(), rs.gdn_wy_h.ptr(),
+                                             rs.gdn_wy_vnew.ptr(), rs.gdn_wy_sf.ptr(),
+                                             1, T_wy, nk_l, nv_l, dh, kWyChunk))
+                    return fail(rs, "chunk_gdn_fwd_h_v310");
+                if (!op_chunk_gdn_fwd_o_v310(st, ws, rs.gdn_wy_qk.ptr(), rs.gdn_wy_kk.ptr(),
+                                             rs.gdn_wy_vnew.ptr(), rs.gdn_wy_h.ptr(),
+                                             rs.gdn_wy_gk.ptr(), rs.gdn_wy_o.ptr(),
+                                             1, T_wy, nk_l, nv_l, dh, inv_sqrt_dh, kWyChunk))
+                    return fail(rs, "chunk_gdn_fwd_o_v310");
+                // Transpose final_state back [nv_l, dh, dh] FP32 -> FP16 transposed slot
+                if (!op_cast_v(st, ws, nd_dense(rs.gdn_wy_sf.ptr(), {nv_l, dh, dh}),
+                               ACL_FLOAT, nd_dense(rs.gdn_wy_st16.ptr(), {nv_l, dh, dh}),
+                               ACL_FLOAT16) ||
+                    !op_muls_v(st, ws,
+                               nd_strided(rs.gdn_wy_st16.ptr(), {nv_l, dh, dh},
+                                          {dh * dh, 1, dh}, {nv_l, dh, dh}, 0),
+                               1.0f, nd_dense(s_ptr, {nv_l, dh, dh}), ACL_FLOAT16))
+                    return fail(rs, "gdn wy final state writeback");
+                // Transpose o [1, nv_l, T_wy, dh] -> [T_wy, nv_l, dh] into gdn_o_out
+                if (!op_muls_v(st, ws,
+                               nd_strided(rs.gdn_wy_o.ptr(), {T_wy, nv_l, dh},
+                                          {dh, T_wy * dh, 1}, {nv_l, T_wy, dh}, 0),
+                               1.0f, nd_dense(rs.gdn_o_out.ptr(), {T_wy, nv_l, dh}),
+                               ACL_FLOAT16))
+                    return fail(rs, "gdn wy out transpose");
+                if (steps > T_wy) {
+                    const int rem = static_cast<int>(steps - T_wy);
+                    int32_t* sidx = static_cast<int32_t*>(rs.gdn_sidx_slot_i32.ptr());
+                    if (!op_recurrent_gdn_v310(
+                            st, ws, off16(rs.gdn_l2q.ptr(), T_wy * kd_l),
+                            off16(rs.gdn_l2k.ptr(), T_wy * kd_l),
+                            off16(rs.gdn_bv.ptr(), T_wy * vd_l),
+                            off16(rs.gate_beta_f16.ptr(), T_wy * nv_l),
+                            rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                            off32(rs.gdn_seq_chunk_i32.ptr(),
+                                  static_cast<int64_t>(rem) * kMaxBatch),
+                            sidx, off32(rs.gate_d_f32.ptr(), T_wy * nv_l), nullptr,
+                            off16(rs.gdn_o_out.ptr(), T_wy * vd_l), rem, nk_l, nv_l,
+                            dh, rs.slots, 1, inv_sqrt_dh))
+                        return fail(rs, "recurrent_gdn_v310 rows G1 wy tail");
+                }
+                wy_done = true;
+            }
+        }
+        if (!wy_done) {
+        // Phase 15B: chunked multi-token GDN recurrent for G=1 prefill.
         int32_t* sidx = static_cast<int32_t*>(rs.gdn_sidx_slot_i32.ptr());
         for (int t0 = 0; t0 < steps; t0 += kGdnPrefillChunkRows) {
             const int cs = std::min(kGdnPrefillChunkRows, steps - t0);
@@ -5877,6 +5991,7 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                     off16(rs.gdn_o_out.ptr(), static_cast<int64_t>(t0) * vd_l), cs, nk_l, nv_l,
                     dh, rs.slots, 1, inv_sqrt_dh))
                 return fail(rs, "recurrent_gdn_v310 rows G1 chunk");
+        }
         }
     } else if (!alt_mode && kGdnPrefillChunkRows > 1 && G > 1) {
         const int gdn_gm_chunk = std::min(8, kGdnPrefillChunkRows);
@@ -6783,6 +6898,7 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
                 : rs.kv_gather_idx_i32.copy_h2d_async(
                       kv_gather_idx_host.data(),
                       static_cast<size_t>(nkv_local) * static_cast<size_t>(G) * 4u, st);
+        rs.wy_slot0 = gdn_sidx_host.empty() ? 0 : gdn_sidx_host[0];
         if (!rs.embed_stage.copy_h2d_async(
                 embed_host.data(), static_cast<size_t>(R) * static_cast<size_t>(W) * 2u,
                 st) ||

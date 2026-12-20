@@ -533,10 +533,19 @@ CustomOps310::CustomOps310() {
         gdn_ws = reinterpret_cast<FnGdnGetWs>(dlsym(h_gdn_, "aclnnRecurrentGatedDeltaRuleV310GetWorkspaceSize"));
         gdn_exec = reinterpret_cast<FnExec>(dlsym(h_gdn_, "aclnnRecurrentGatedDeltaRuleV310"));
         gdn_ok_ = conv1d_ws && conv1d_exec && gdn_ws && gdn_exec;
+        gdn_wy_ws = reinterpret_cast<FnChunkWyGetWs>(dlsym(h_gdn_, "aclnnChunkGatedDeltaRuleComputeWyGetWorkspaceSize"));
+        gdn_wy_exec = reinterpret_cast<FnExec>(dlsym(h_gdn_, "aclnnChunkGatedDeltaRuleComputeWy"));
+        gdn_fwdh_ws = reinterpret_cast<FnChunkFwdHGetWs>(dlsym(h_gdn_, "aclnnChunkGatedDeltaRuleFwdHVllmGetWorkspaceSize"));
+        gdn_fwdh_exec = reinterpret_cast<FnExec>(dlsym(h_gdn_, "aclnnChunkGatedDeltaRuleFwdHVllm"));
+        gdn_fwdo_ws = reinterpret_cast<FnChunkFwdOGetWs>(dlsym(h_gdn_, "aclnnChunkFwdOVllmGetWorkspaceSize"));
+        gdn_fwdo_exec = reinterpret_cast<FnExec>(dlsym(h_gdn_, "aclnnChunkFwdOVllm"));
+        gdn_wy_ok_ = gdn_wy_ws && gdn_wy_exec && gdn_fwdh_ws && gdn_fwdh_exec &&
+                     gdn_fwdo_ws && gdn_fwdo_exec;
     }
 
     LOG_INFO(std::string("custom310 ops: w4a8=") + (w4a8_ok_ ? "ready" : "unavailable") +
-             " gdn_v310=" + (gdn_ok_ ? "ready" : "unavailable"));
+             " gdn_v310=" + (gdn_ok_ ? "ready" : "unavailable") +
+             " gdn_wy=" + (gdn_wy_ok_ ? "ready" : "unavailable"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1393,6 +1402,97 @@ bool op_recurrent_gdn_v310(aclrtStream stream, DevWorkspace& ws,
     void* wp = ws.ensure(wsz);
     if (wsz > 0 && !wp) return false;
     return check_op("RecurrentGdnV310", ops.gdn_exec(wp, wsz, ex, stream));
+}
+
+bool op_chunk_gdn_wy_v310(aclrtStream stream, DevWorkspace& ws,
+                          void* q_fp16, void* k_fp16, void* v_fp16,
+                          void* g_f32, void* beta_fp16,
+                          void* q_k_fp16, void* k_k_fp16, void* w_k_fp16,
+                          void* u_k_fp16, void* g_k_f32,
+                          int64_t B, int64_t T, int64_t nk, int64_t nv,
+                          int64_t dh, int64_t chunk_size) {
+    auto& ops = CustomOps310::instance();
+    if (!ops.has_gdn_wy_v310()) return false;
+    auto tQ = make_nd({B, T, nk, dh}, ACL_FLOAT16, q_fp16);
+    auto tK = make_nd({B, T, nk, dh}, ACL_FLOAT16, k_fp16);
+    auto tV = make_nd({B, T, nv, dh}, ACL_FLOAT16, v_fp16);
+    auto tG = make_nd({B, T, nv}, ACL_FLOAT, g_f32);
+    auto tB = make_nd({B, T, nv}, ACL_FLOAT16, beta_fp16);
+    auto tQK = make_nd({B, nk, T, dh}, ACL_FLOAT16, q_k_fp16);
+    auto tKK = make_nd({B, nk, T, dh}, ACL_FLOAT16, k_k_fp16);
+    auto tWK = make_nd({B, nv, T, dh}, ACL_FLOAT16, w_k_fp16);
+    auto tUK = make_nd({B, nv, T, dh}, ACL_FLOAT16, u_k_fp16);
+    auto tGK = make_nd({B, nv, T}, ACL_FLOAT, g_k_f32);
+    if (!tQ || !tK || !tV || !tG || !tB || !tQK || !tKK || !tWK || !tUK || !tGK) return false;
+    uint64_t wsz = 0;
+    aclOpExecutor* ex = nullptr;
+    if (!check_op("ChunkGdnWyGetWs",
+                  ops.gdn_wy_ws(tQ.p, tK.p, tV.p, tG.p, tB.p, chunk_size,
+                                tQK.p, tKK.p, tWK.p, tUK.p, tGK.p, &wsz, &ex))) {
+        return false;
+    }
+    void* wp = ws.ensure(wsz);
+    if (wsz > 0 && !wp) return false;
+    return check_op("ChunkGdnWy", ops.gdn_wy_exec(wp, wsz, ex, stream));
+}
+
+bool op_chunk_gdn_fwd_h_v310(aclrtStream stream, DevWorkspace& ws,
+                             void* k_k_fp16, void* w_k_fp16, void* u_k_fp16,
+                             void* g_k_f32, void* init_state_f32,
+                             void* h_out_fp16, void* v_new_fp16, void* final_state_f32,
+                             int64_t B, int64_t T, int64_t nk, int64_t nv,
+                             int64_t dh, int64_t chunk_size) {
+    auto& ops = CustomOps310::instance();
+    if (!ops.has_gdn_wy_v310()) return false;
+    const int64_t n_chunks = T / chunk_size;
+    auto tKK = make_nd({B, nk, T, dh}, ACL_FLOAT16, k_k_fp16);
+    auto tWK = make_nd({B, nv, T, dh}, ACL_FLOAT16, w_k_fp16);
+    auto tUK = make_nd({B, nv, T, dh}, ACL_FLOAT16, u_k_fp16);
+    auto tGK = make_nd({B, nv, T}, ACL_FLOAT, g_k_f32);
+    auto tS0 = make_nd({B, nv, dh, dh}, ACL_FLOAT, init_state_f32);
+    auto tH = make_nd({B, nv, n_chunks, dh, dh}, ACL_FLOAT16, h_out_fp16);
+    auto tVn = make_nd({B, nv, T, dh}, ACL_FLOAT16, v_new_fp16);
+    auto tSf = make_nd({B, nv, dh, dh}, ACL_FLOAT, final_state_f32);
+    if (!tKK || !tWK || !tUK || !tGK || !tS0 || !tH || !tVn || !tSf) return false;
+    uint64_t wsz = 0;
+    aclOpExecutor* ex = nullptr;
+    if (!check_op("ChunkGdnFwdHGetWs",
+                  ops.gdn_fwdh_ws(tKK.p, tWK.p, tUK.p, tGK.p, nullptr, tS0.p,
+                                  /*outputFinalState=*/true, chunk_size, /*saveNewValue=*/true,
+                                  nullptr, nullptr, /*useExp2=*/false, /*transposeStateLayout=*/false,
+                                  tH.p, tVn.p, tSf.p, &wsz, &ex))) {
+        return false;
+    }
+    void* wp = ws.ensure(wsz);
+    if (wsz > 0 && !wp) return false;
+    return check_op("ChunkGdnFwdH", ops.gdn_fwdh_exec(wp, wsz, ex, stream));
+}
+
+bool op_chunk_gdn_fwd_o_v310(aclrtStream stream, DevWorkspace& ws,
+                             void* q_k_fp16, void* k_k_fp16, void* v_new_fp16,
+                             void* h_out_fp16, void* g_k_f32, void* o_out_fp16,
+                             int64_t B, int64_t T, int64_t nk, int64_t nv,
+                             int64_t dh, double scale, int64_t chunk_size) {
+    auto& ops = CustomOps310::instance();
+    if (!ops.has_gdn_wy_v310()) return false;
+    const int64_t n_chunks = T / chunk_size;
+    auto tQK = make_nd({B, nk, T, dh}, ACL_FLOAT16, q_k_fp16);
+    auto tKK = make_nd({B, nk, T, dh}, ACL_FLOAT16, k_k_fp16);
+    auto tVn = make_nd({B, nv, T, dh}, ACL_FLOAT16, v_new_fp16);
+    auto tH = make_nd({B, nv, n_chunks, dh, dh}, ACL_FLOAT16, h_out_fp16);
+    auto tGK = make_nd({B, nv, T}, ACL_FLOAT, g_k_f32);
+    auto tO = make_nd({B, nv, T, dh}, ACL_FLOAT16, o_out_fp16);
+    if (!tQK || !tKK || !tVn || !tH || !tGK || !tO) return false;
+    uint64_t wsz = 0;
+    aclOpExecutor* ex = nullptr;
+    if (!check_op("ChunkGdnFwdOGetWs",
+                  ops.gdn_fwdo_ws(tQK.p, tKK.p, tVn.p, tH.p, tGK.p,
+                                  nullptr, nullptr, scale, chunk_size, tO.p, &wsz, &ex))) {
+        return false;
+    }
+    void* wp = ws.ensure(wsz);
+    if (wsz > 0 && !wp) return false;
+    return check_op("ChunkGdnFwdO", ops.gdn_fwdo_exec(wp, wsz, ex, stream));
 }
 
 // ---------------------------------------------------------------------------

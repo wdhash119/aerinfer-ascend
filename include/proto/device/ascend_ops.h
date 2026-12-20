@@ -176,6 +176,7 @@ public:
 
     bool has_w4a8() const { return w4a8_ok_; }
     bool has_gdn_v310() const { return gdn_ok_; }
+    bool has_gdn_wy_v310() const { return gdn_wy_ok_; }
 
     // W4A8 native INT4 MoE function pointers
     using FnPackGetWs = aclnnStatus (*)(const aclTensor*, const aclTensor*, const aclTensor*,
@@ -197,6 +198,24 @@ public:
                                        const aclTensor*, float, aclTensor*, uint64_t*,
                                        aclOpExecutor**);
 
+    // Chunked WY GDN prefill ops (Cube-accelerated on Ascend 310P)
+    using FnChunkWyGetWs = aclnnStatus (*)(const aclTensor*, const aclTensor*, const aclTensor*,
+                                           const aclTensor*, const aclTensor*, int64_t,
+                                           const aclTensor*, const aclTensor*, const aclTensor*,
+                                           const aclTensor*, const aclTensor*, uint64_t*,
+                                           aclOpExecutor**);
+    using FnChunkFwdHGetWs = aclnnStatus (*)(const aclTensor*, const aclTensor*, const aclTensor*,
+                                             const aclTensor*, const aclTensor*, const aclTensor*,
+                                             bool, int64_t, bool, const aclIntArray*,
+                                             const aclIntArray*, bool, bool,
+                                             const aclTensor*, const aclTensor*, const aclTensor*,
+                                             uint64_t*, aclOpExecutor**);
+    using FnChunkFwdOGetWs = aclnnStatus (*)(const aclTensor*, const aclTensor*, const aclTensor*,
+                                             const aclTensor*, const aclTensor*,
+                                             const aclIntArray*, const aclIntArray*,
+                                             double, int64_t, const aclTensor*,
+                                             uint64_t*, aclOpExecutor**);
+
     FnPackGetWs w4_pack_ws = nullptr;
     FnExec w4_pack_exec = nullptr;
     FnPackGetWs w4_swiglu_pack_ws = nullptr;
@@ -208,6 +227,12 @@ public:
     FnExec conv1d_exec = nullptr;
     FnGdnGetWs gdn_ws = nullptr;
     FnExec gdn_exec = nullptr;
+    FnChunkWyGetWs gdn_wy_ws = nullptr;
+    FnExec gdn_wy_exec = nullptr;
+    FnChunkFwdHGetWs gdn_fwdh_ws = nullptr;
+    FnExec gdn_fwdh_exec = nullptr;
+    FnChunkFwdOGetWs gdn_fwdo_ws = nullptr;
+    FnExec gdn_fwdo_exec = nullptr;
 
 private:
     CustomOps310();
@@ -215,6 +240,7 @@ private:
     void* h_gdn_ = nullptr;
     bool w4a8_ok_ = false;
     bool gdn_ok_ = false;
+    bool gdn_wy_ok_ = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -434,6 +460,27 @@ bool op_recurrent_gdn_v310(aclrtStream stream, DevWorkspace& ws,
                            void* out_fp16,
                            int64_t T, int64_t nk, int64_t nv, int64_t dh,
                            int64_t num_slots, int64_t num_seqs, float scale);
+
+bool op_chunk_gdn_wy_v310(aclrtStream stream, DevWorkspace& ws,
+                          void* q_fp16, void* k_fp16, void* v_fp16,
+                          void* g_f32, void* beta_fp16,
+                          void* q_k_fp16, void* k_k_fp16, void* w_k_fp16,
+                          void* u_k_fp16, void* g_k_f32,
+                          int64_t B, int64_t T, int64_t nk, int64_t nv,
+                          int64_t dh, int64_t chunk_size = 64);
+
+bool op_chunk_gdn_fwd_h_v310(aclrtStream stream, DevWorkspace& ws,
+                             void* k_k_fp16, void* w_k_fp16, void* u_k_fp16,
+                             void* g_k_f32, void* init_state_f32,
+                             void* h_out_fp16, void* v_new_fp16, void* final_state_f32,
+                             int64_t B, int64_t T, int64_t nk, int64_t nv,
+                             int64_t dh, int64_t chunk_size = 64);
+
+bool op_chunk_gdn_fwd_o_v310(aclrtStream stream, DevWorkspace& ws,
+                             void* q_k_fp16, void* k_k_fp16, void* v_new_fp16,
+                             void* h_out_fp16, void* g_k_f32, void* o_out_fp16,
+                             int64_t B, int64_t T, int64_t nk, int64_t nv,
+                             int64_t dh, double scale, int64_t chunk_size = 64);
 
 // ---------------------------------------------------------------------------
 // ACLGraph (aclmdlRI) RAII Handle
