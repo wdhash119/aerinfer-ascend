@@ -150,13 +150,17 @@ bool merge_topk_argmax(int rows, int world, const int* vocab_l, const int* vocab
 struct DeviceQwen4Options {
     int tp = 0;               // 0 auto, 1, 2
     bool dense_w8a8 = true;   // selective W8A8-NZ for GDN qkvz / QSA qkv / lm_head
+    bool hc_w8a8 = true;      // Phase 9: W8A8-NZ for HC down_inj/up (requires dense_w8a8)
+    bool out_w8a8 = true;     // Phase 9: W8A8-NZ for GDN sout, QSA o_proj, MTP fc (requires dense_w8a8)
+    bool shared_w8a8 = true;  // Phase 9: W8A8-NZ for MoE shared sgu/sd (requires dense_w8a8)
     bool use_cpu_moe = true;  // keep host CPU MoE fallback path
     bool moe_w4a8 = true;     // Phase 3 device W4A8 Cube MoE (false = CPU MoE)
     bool aclgraph = true;     // Phase 4 ACLGraph capture/replay (false = eager)
     int max_seq_len = 4096;   // KV cache / attention capacity per slot
     int slots = 8;            // persistent sequence slots (1..8)
 
-    // Reads PROTO_TP / PROTO_DENSE_W8A8 / PROTO_MOE_W4A8 / PROTO_ACLGRAPH /
+    // Reads PROTO_TP / PROTO_DENSE_W8A8 / PROTO_HC_W8A8 / PROTO_OUT_W8A8 /
+    // PROTO_SHARED_W8A8 / PROTO_MOE_W4A8 / PROTO_ACLGRAPH /
     // PROTO_DEVICE_MAX_SEQ / PROTO_SLOTS.
     static DeviceQwen4Options from_env();
 };
@@ -404,6 +408,14 @@ public:
                                 const int* next_tokens, const int* cell_positions,
                                 std::vector<float>& sample_hidden,
                                 std::vector<float>& multi_out,
+                                std::vector<int>& argmax_out);
+
+    // Phase 9: single-slot T=2 verify with device topk(k=2) argmax fast path.
+    // Same state/checkpoint semantics as forward_ex(ids, pos, true, multi, true)
+    // for T==2, reusing the T=2 ACLGraph bucket and returning argmax_out [2]
+    // without materializing full [2*vocab] logits (auto-fallback on tie/NaN).
+    void verify_t2_slot0_argmax(const std::vector<int>& token_ids, int pos_offset,
+                                std::vector<float>* multi_hidden_out,
                                 std::vector<int>& argmax_out);
 
     // --- diagnostics -------------------------------------------------------

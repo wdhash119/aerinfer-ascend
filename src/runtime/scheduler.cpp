@@ -211,11 +211,13 @@ struct Scheduler::Impl {
     std::vector<float> paste_mprev_;   // [G*W]
     std::vector<float> paste_sh_;
     std::vector<float> paste_mo_;
-    // c=1 fast path (legacy slot-0 T=2 API) output buffers.
+    // c=1 fast path (slot-0 T=2 argmax + batched MTP argmax/kv-only) output buffers.
     std::vector<float> fast_sh_;
     std::vector<float> fast_multi_;
     std::vector<float> fast_logits_;
     std::vector<float> fast_vmulti_;
+    std::vector<int> fast_draft_argmax_;
+    std::vector<int> fast_verify_argmax_;
     // Fallback single-row sampler scratch.
     std::vector<float> sample_lg_;
 
@@ -1354,38 +1356,34 @@ struct Scheduler::Impl {
     // --- c=1 single-slot T=2 fast path (legacy slot-0 API) ------------------
     void spec_single_fast_path(Req& r) {
         const size_t W = static_cast<size_t>(W_);
-        const size_t V = static_cast<size_t>(vocab_);
         const auto tw0 = std::chrono::steady_clock::now();
         const int old_pos = r.spec_pos;
+        static const std::vector<int> slot0_vec = {0};
 
-        // Draft cell on slot 0 (legacy mtp_layer + head_logits), persistent out.
+        // Phase 9: Draft cell on slot 0 via device argmax fast path (no full logits D2H).
         const auto td0 = std::chrono::steady_clock::now();
-        ex.mtp_layer(r.spec_anchor.data(), &r.spec_first_token, 1, r.spec_pos - 1, fast_sh_,
-                     fast_multi_);
-        ex.head_logits(fast_sh_.data(), 1, fast_logits_);
-        const int d = sample_row(r, fast_logits_.data(), r.generated);
+        int cell_pos = r.spec_pos - 1;
+        ex.mtp_cells_batch_argmax(slot0_vec, r.spec_anchor.data(), &r.spec_first_token,
+                                  &cell_pos, fast_sh_, fast_multi_, fast_draft_argmax_);
+        if (fast_draft_argmax_.size() != 1) {
+            throw std::runtime_error("scheduler: fast draft argmax size mismatch");
+        }
+        const int d = fast_draft_argmax_[0];
         r.spec_draft = d;
         const double draft_ms = ms_since(td0);
 
-        // Verify [u, d] through the slot-0 T=2 graph (record_checkpoints=true).
+        // Phase 9: Verify [u, d] through slot-0 T=2 graph + device topk argmax.
         const std::vector<int> ids = {r.spec_first_token, d};
         const auto tv0 = std::chrono::steady_clock::now();
-        std::vector<float> logits = ex.forward_ex(ids, r.spec_pos, /*all_logits=*/true,
-                                                  &fast_vmulti_, /*record_checkpoints=*/true);
+        ex.verify_t2_slot0_argmax(ids, r.spec_pos, &fast_vmulti_, fast_verify_argmax_);
         const double verify_ms = ms_since(tv0);
-        if (logits.size() != 2 * V || fast_vmulti_.size() < 2 * W) {
-            throw std::runtime_error("scheduler: fast verify output size mismatch");
+        if (fast_verify_argmax_.size() != 2 || fast_vmulti_.size() < 2 * W) {
+            throw std::runtime_error("scheduler: fast verify argmax output size mismatch");
         }
 
-        const int target0 = sample_row(r, logits.data(), r.generated);
+        const int target0 = fast_verify_argmax_[0];
         const bool acc = (target0 == d);
-        int correction = target0;
-        if (acc) {
-            hist_buf_.clear();
-            hist_buf_.insert(hist_buf_.end(), r.generated.begin(), r.generated.end());
-            hist_buf_.push_back(d);
-            correction = sample_row(r, logits.data() + V, hist_buf_);
-        }
+        const int correction = acc ? fast_verify_argmax_[1] : target0;
         bool stop = false;
         if (acc) stop = spec_commit_token(r, d);
         if (!stop) stop = spec_commit_token(r, correction);
@@ -1405,7 +1403,9 @@ struct Scheduler::Impl {
                 const auto tp0 = std::chrono::steady_clock::now();
                 int tok = d;
                 int cp = old_pos;  // SpecRunner: pos_ + K - 1 with K=1
-                ex.mtp_layer(fast_multi_.data(), &tok, 1, cp, paste_sh_, paste_mo_);
+                // Phase 9: KV-only paste fast path (skips MTP attention/MoE/head).
+                ex.mtp_cells_batch(slot0_vec, fast_multi_.data(), &tok, &cp, paste_sh_, paste_mo_,
+                                   nullptr, /*need_outputs=*/false);
                 paste_ms = ms_since(tp0);
             }
         }
