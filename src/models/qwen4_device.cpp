@@ -555,6 +555,14 @@ struct RankState {
     int graphP_steps = 0;
     uint64_t captured_opsP = 0;
     int graphP_stack_cur = 0;  // final multi-stack buffer index of the captured body
+    // Phase 12A: dynamic-slot MTP draft ACLGraph (PROTO_MTP_GRAPH=1).
+    // Shares the 310P 2-graph hardware limit with the active verify graph
+    // (graph2 for c=1 or graphP for c>=2, mutually exclusive).
+    AclGraphHandle graphM;
+    bool graphM_valid = false;
+    int graphM_G = 0;
+    int graphM_Sm = 0;
+    uint64_t captured_opsM = 0;
     // snapshot buffers for batch-graph capture (slots x state full copy; only
     // allocated when a multi-slot batch bucket is configured).
     std::vector<DevMem> full_gconv_snap, full_gdn_snap;
@@ -596,6 +604,7 @@ struct DeviceQwen4Executor::Impl {
     bool pair_graph = false;
     bool topk_in_graph = true;  // Phase 9: capture op_topk_last(k=2) inside graph2/graphP
     bool ple_vec = true;        // Phase 9B: vectorized PLE rows (PROTO_PLE_VEC=0|1)
+    bool mtp_graph = true;      // Phase 12A: MTP draft ACLGraph (PROTO_MTP_GRAPH=0|1)
     int pair_kv_window = 1024;  // Phase 9B: QSA KV window for graphP (PROTO_PAIR_KV_WINDOW; 0=max_seq)
     double rms_eps = 1e-6;
     int eos_token = 0;
@@ -706,6 +715,9 @@ struct DeviceQwen4Executor::Impl {
             }
             if (const char* e = std::getenv("PROTO_PLE_VEC")) {
                 ple_vec = !(e[0] == '0' && e[1] == '\0');
+            }
+            if (const char* e = std::getenv("PROTO_MTP_GRAPH")) {
+                mtp_graph = !(e[0] == '0' && e[1] == '\0');
             }
             if (const char* e = std::getenv("PROTO_PAIR_KV_WINDOW")) {
                 const int v = std::atoi(e);
@@ -1226,10 +1238,11 @@ struct DeviceQwen4Executor::Impl {
     // right after the QSA K/V scatter. `slots_host` holds G slot ids read-only
     // for the QSA attention block addressing (not captured into any graph).
     bool mtp_qsa_rows(RankState& rs, int r, void* x, int G, const int* slots_host,
-                      bool kv_only, int Sm_eff, aclrtStream st, DevWorkspace& ws);
+                      bool kv_only, int Sm_eff, aclrtStream st, DevWorkspace& ws,
+                      bool dynamic_slots = false);
     bool mtp_cell_body_batch(RankState& rs, int r, int G, const int* slots_host,
                              bool kv_only, int Sm_eff, aclrtStream st, DevWorkspace& ws,
-                             int& final_stack);
+                             int& final_stack, bool dynamic_slots = false);
     bool ple_device_inject(RankState& rs, aclrtStream st, DevWorkspace& ws);
     bool w4a8_layer_body(RankState& rs, int r, int L, int pos, aclrtStream st,
                          DevWorkspace& ws);
@@ -2882,7 +2895,8 @@ bool DeviceQwen4Executor::Impl::mtp_cell_body(RankState& rs, int r, aclrtStream 
 // host slot ids (eager only; never captured into a graph).
 bool DeviceQwen4Executor::Impl::mtp_qsa_rows(RankState& rs, int r, void* x, int G,
                                              const int* slots_host, bool kv_only, int Sm_eff,
-                                             aclrtStream st, DevWorkspace& ws) {
+                                             aclrtStream st, DevWorkspace& ws,
+                                             bool dynamic_slots) {
     const QsaDevW& qw = rs.mtp_qsa;
     const int nq_l = rs.nq_l, nkv_l = rs.nkv_l, hd = rs.hd_q, Gq = rs.G_q;
     const int qdim_l = rs.qdim_l, kvdim_l = rs.kvdim_l, Nqkv = rs.qkv_rows;
@@ -2946,42 +2960,131 @@ bool DeviceQwen4Executor::Impl::mtp_qsa_rows(RankState& rs, int r, void* x, int 
         return fail(rs, "scatter mtp kv v batch");
     prof_mark(rs, st, 28, pprev);  // mtp qsa KV scatter
     if (kv_only) return true;
-    const int64_t kv_elems = static_cast<int64_t>(max_seq) * hd;
-    for (int g = 0; g < G; ++g) {
-        const int slot = slots_host[g];
-        const int64_t qoff = static_cast<int64_t>(g) * qdim_l;
-        uint8_t* mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
-                          static_cast<size_t>(g) * static_cast<size_t>(Gq) *
-                              static_cast<size_t>(Sm) * 4u;
-        for (int lkh = 0; lkh < nkv_l; ++lkh) {
-            void* qgrp = off16(rs.q_rope_b.ptr(), qoff + static_cast<int64_t>(lkh) * Gq * hd);
-            const int64_t blk_elems = (static_cast<int64_t>(lkh) * nslots + slot) * kv_elems;
-            uint8_t* kcache =
-                static_cast<uint8_t*>(rs.mtp_kv_k.ptr()) + static_cast<size_t>(blk_elems) * 2u;
-            uint8_t* vcache =
-                static_cast<uint8_t*>(rs.mtp_kv_v.ptr()) + static_cast<size_t>(blk_elems) * 2u;
-            if (!op_bmm(st, ws, qgrp, kcache, rs.scores_f16.ptr(), 1, Gq, hd, Sm, true,
-                        ACL_FLOAT16))
-                return fail(rs, "bmm(scores mtp batch)");
-            if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), {Gq, Sm},
+    if (dynamic_slots) {
+        // Phase 12A: dynamic-slot KV gather into row_kv_k/v [nkv_l*G, Sm, hd]
+        // so one captured graphM(G, Sm) replays for any slot permutation.
+        const int64_t kv_cols = static_cast<int64_t>(Sm) * hd;
+        if (Sm < max_seq) {
+            const int64_t kv_src_rows = static_cast<int64_t>(nkv_l) * nslots * max_seq;
+            const int64_t n_win = static_cast<int64_t>(nkv_l) * G * Sm;
+            if (!op_index_select_rows(st, ws, rs.mtp_kv_k.ptr(), kv_src_rows, hd, ACL_FLOAT16,
+                                      rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_k.ptr()))
+                return fail(rs, "index_select(mtp kv k win)");
+            if (!op_index_select_rows(st, ws, rs.mtp_kv_v.ptr(), kv_src_rows, hd, ACL_FLOAT16,
+                                      rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_v.ptr()))
+                return fail(rs, "index_select(mtp kv v win)");
+        } else {
+            const int64_t kv_src_rows = static_cast<int64_t>(nkv_l) * nslots;
+            if (!op_index_select_rows(st, ws, rs.mtp_kv_k.ptr(), kv_src_rows, kv_cols, ACL_FLOAT16,
+                                      rs.kv_gather_idx_i32.ptr(), static_cast<int64_t>(nkv_l) * G,
+                                      rs.row_kv_k.ptr()))
+                return fail(rs, "index_select(mtp kv k)");
+            if (!op_index_select_rows(st, ws, rs.mtp_kv_v.ptr(), kv_src_rows, kv_cols, ACL_FLOAT16,
+                                      rs.kv_gather_idx_i32.ptr(), static_cast<int64_t>(nkv_l) * G,
+                                      rs.row_kv_v.ptr()))
+                return fail(rs, "index_select(mtp kv v)");
+        }
+        if (nkv_l == 1 && G > 1) {
+            const int64_t G64 = G, M64 = Gq, Sm64 = Sm, H64 = hd;
+            const std::vector<int64_t> dims3 = {G64, M64, Sm64};
+            if (!op_bmm(st, ws, rs.q_rope_b.ptr(), rs.row_kv_k.ptr(), rs.scores_f16.ptr(),
+                        G64, M64, H64, Sm64, true, ACL_FLOAT16))
+                return fail(rs, "bmm(scores mtp dyn)");
+            if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), dims3,
                          ACL_FLOAT16))
-                return fail(rs, "op_muls(scores mtp batch)");
+                return fail(rs, "op_muls(scores mtp dyn)");
             if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
-                         ACL_FLOAT, {Gq, Sm}))
-                return fail(rs, "op_cast(scores mtp batch)");
-            if (!op_add(st, ws, rs.scores_f32.ptr(), mask_g, rs.scores_masked_f32.ptr(),
-                        {Gq, Sm}, ACL_FLOAT))
-                return fail(rs, "op_add(attn mask mtp batch)");
+                         ACL_FLOAT, dims3))
+                return fail(rs, "op_cast(scores mtp dyn)");
+            if (!op_add_v(st, ws, nd_dense(rs.scores_f32.ptr(), dims3),
+                          nd_dense(rs.attn_mask_dev.ptr(), dims3),
+                          nd_dense(rs.scores_masked_f32.ptr(), dims3), ACL_FLOAT))
+                return fail(rs, "op_add(attn mask mtp dyn)");
             if (!op_softmax_last(st, ws, rs.scores_masked_f32.ptr(), rs.probs_f32.ptr(),
-                                 {Gq, Sm}, ACL_FLOAT))
-                return fail(rs, "op_softmax(scores mtp batch)");
+                                 dims3, ACL_FLOAT))
+                return fail(rs, "op_softmax(scores mtp dyn)");
             if (!op_cast(st, ws, rs.probs_f32.ptr(), ACL_FLOAT, rs.probs_f16.ptr(),
-                         ACL_FLOAT16, {Gq, Sm}))
-                return fail(rs, "op_cast(probs mtp batch)");
-            if (!op_bmm(st, ws, rs.probs_f16.ptr(), vcache,
-                        off16(rs.attn_b.ptr(), qoff + static_cast<int64_t>(lkh) * Gq * hd), 1,
-                        Gq, Sm, hd, false, ACL_FLOAT16))
-                return fail(rs, "bmm(pv mtp batch)");
+                         ACL_FLOAT16, dims3))
+                return fail(rs, "op_cast(probs mtp dyn)");
+            if (!op_bmm(st, ws, rs.probs_f16.ptr(), rs.row_kv_v.ptr(), rs.attn_b.ptr(),
+                        G64, M64, Sm64, H64, false, ACL_FLOAT16))
+                return fail(rs, "bmm(pv mtp dyn)");
+        } else {
+            for (int g = 0; g < G; ++g) {
+                const int64_t qoff = static_cast<int64_t>(g) * qdim_l;
+                uint8_t* mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
+                                  static_cast<size_t>(g) * static_cast<size_t>(Gq) *
+                                      static_cast<size_t>(Sm) * 4u;
+                for (int lkh = 0; lkh < nkv_l; ++lkh) {
+                    void* qgrp = off16(rs.q_rope_b.ptr(),
+                                       qoff + static_cast<int64_t>(lkh) * Gq * hd);
+                    const int64_t blk = (static_cast<int64_t>(lkh) * G + g) * kv_cols;
+                    void* kcache = off16(rs.row_kv_k.ptr(), blk);
+                    void* vcache = off16(rs.row_kv_v.ptr(), blk);
+                    if (!op_bmm(st, ws, qgrp, kcache, rs.scores_f16.ptr(), 1, Gq, hd, Sm, true,
+                                ACL_FLOAT16))
+                        return fail(rs, "bmm(scores mtp dyn1)");
+                    if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), {Gq, Sm},
+                                 ACL_FLOAT16))
+                        return fail(rs, "op_muls(scores mtp dyn1)");
+                    if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
+                                 ACL_FLOAT, {Gq, Sm}))
+                        return fail(rs, "op_cast(scores mtp dyn1)");
+                    if (!op_add(st, ws, rs.scores_f32.ptr(), mask_g, rs.scores_masked_f32.ptr(),
+                                {Gq, Sm}, ACL_FLOAT))
+                        return fail(rs, "op_add(attn mask mtp dyn1)");
+                    if (!op_softmax_last(st, ws, rs.scores_masked_f32.ptr(), rs.probs_f32.ptr(),
+                                         {Gq, Sm}, ACL_FLOAT))
+                        return fail(rs, "op_softmax(scores mtp dyn1)");
+                    if (!op_cast(st, ws, rs.probs_f32.ptr(), ACL_FLOAT, rs.probs_f16.ptr(),
+                                 ACL_FLOAT16, {Gq, Sm}))
+                        return fail(rs, "op_cast(probs mtp dyn1)");
+                    if (!op_bmm(st, ws, rs.probs_f16.ptr(), vcache,
+                                off16(rs.attn_b.ptr(),
+                                      qoff + static_cast<int64_t>(lkh) * Gq * hd),
+                                1, Gq, Sm, hd, false, ACL_FLOAT16))
+                        return fail(rs, "bmm(pv mtp dyn1)");
+                }
+            }
+        }
+    } else {
+        const int64_t kv_elems = static_cast<int64_t>(max_seq) * hd;
+        for (int g = 0; g < G; ++g) {
+            const int slot = slots_host[g];
+            const int64_t qoff = static_cast<int64_t>(g) * qdim_l;
+            uint8_t* mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
+                              static_cast<size_t>(g) * static_cast<size_t>(Gq) *
+                                  static_cast<size_t>(Sm) * 4u;
+            for (int lkh = 0; lkh < nkv_l; ++lkh) {
+                void* qgrp = off16(rs.q_rope_b.ptr(), qoff + static_cast<int64_t>(lkh) * Gq * hd);
+                const int64_t blk_elems = (static_cast<int64_t>(lkh) * nslots + slot) * kv_elems;
+                uint8_t* kcache =
+                    static_cast<uint8_t*>(rs.mtp_kv_k.ptr()) + static_cast<size_t>(blk_elems) * 2u;
+                uint8_t* vcache =
+                    static_cast<uint8_t*>(rs.mtp_kv_v.ptr()) + static_cast<size_t>(blk_elems) * 2u;
+                if (!op_bmm(st, ws, qgrp, kcache, rs.scores_f16.ptr(), 1, Gq, hd, Sm, true,
+                            ACL_FLOAT16))
+                    return fail(rs, "bmm(scores mtp batch)");
+                if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), {Gq, Sm},
+                             ACL_FLOAT16))
+                    return fail(rs, "op_muls(scores mtp batch)");
+                if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
+                             ACL_FLOAT, {Gq, Sm}))
+                    return fail(rs, "op_cast(scores mtp batch)");
+                if (!op_add(st, ws, rs.scores_f32.ptr(), mask_g, rs.scores_masked_f32.ptr(),
+                            {Gq, Sm}, ACL_FLOAT))
+                    return fail(rs, "op_add(attn mask mtp batch)");
+                if (!op_softmax_last(st, ws, rs.scores_masked_f32.ptr(), rs.probs_f32.ptr(),
+                                     {Gq, Sm}, ACL_FLOAT))
+                    return fail(rs, "op_softmax(scores mtp batch)");
+                if (!op_cast(st, ws, rs.probs_f32.ptr(), ACL_FLOAT, rs.probs_f16.ptr(),
+                             ACL_FLOAT16, {Gq, Sm}))
+                    return fail(rs, "op_cast(probs mtp batch)");
+                if (!op_bmm(st, ws, rs.probs_f16.ptr(), vcache,
+                            off16(rs.attn_b.ptr(), qoff + static_cast<int64_t>(lkh) * Gq * hd), 1,
+                            Gq, Sm, hd, false, ACL_FLOAT16))
+                    return fail(rs, "bmm(pv mtp batch)");
+            }
         }
     }
     prof_mark(rs, st, 29, pprev);  // mtp qsa attention
@@ -3014,7 +3117,7 @@ bool DeviceQwen4Executor::Impl::mtp_qsa_rows(RankState& rs, int r, void* x, int 
 bool DeviceQwen4Executor::Impl::mtp_cell_body_batch(RankState& rs, int r, int G,
                                                     const int* slots_host, bool kv_only,
                                                     int Sm_eff, aclrtStream st, DevWorkspace& ws,
-                                                    int& final_stack) {
+                                                    int& final_stack, bool dynamic_slots) {
     const int Hn = H;
     const int Wn = W;
     const int Sn = S;
@@ -3078,7 +3181,8 @@ bool DeviceQwen4Executor::Impl::mtp_cell_body_batch(RankState& rs, int r, int G,
         return false;
     prof_mark(rs, st, 23, pprev);  // mtp hc attn read
     // 6) MTP QSA (batched; kv_only stops after K/V scatter)
-    if (!mtp_qsa_rows(rs, r, rs.hc_mixed.ptr(), G, slots_host, kv_only, Sm_eff, st, ws))
+    if (!mtp_qsa_rows(rs, r, rs.hc_mixed.ptr(), G, slots_host, kv_only, Sm_eff, st, ws,
+                      dynamic_slots))
         return false;
     prof_mark(rs, st, 24, pprev);  // mtp qsa total
     if (kv_only) {
@@ -5671,6 +5775,12 @@ bool DeviceQwen4Executor::Impl::ensure_pair_graph(int G, int steps, int Sm_graph
             rs.graphP_G = 0;
             rs.graphP_steps = 0;
         }
+        // Phase 12A: keep graph2 & graphP mutually exclusive so {verify, graphM} <= 2 graphs.
+        if (rs.graph2_valid) {
+            rs.graph2.destroy();
+            rs.graph2_valid = false;
+            rs.graph2_T = 0;
+        }
         snapshot_states_full_rank(rs, tp.stream(r));
     });
     check_errors("pair graph snapshot");
@@ -6451,6 +6561,13 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
                     rs.graph2.destroy();
                     rs.graph2_valid = false;
                     rs.graph2_T = 0;
+                }
+                // Phase 12A: keep graph2 & graphP mutually exclusive so {verify, graphM} <= 2 graphs.
+                if (rs.graphP_valid) {
+                    rs.graphP.destroy();
+                    rs.graphP_valid = false;
+                    rs.graphP_G = 0;
+                    rs.graphP_steps = 0;
                 }
                 snapshot_states_rank(rs, tp.stream(r));
             });
@@ -7989,9 +8106,38 @@ void DeviceQwen4Executor::Impl::mtp_cells_batch_impl(
         if (cell_positions[static_cast<size_t>(g)] > max_pos)
             max_pos = cell_positions[static_cast<size_t>(g)];
     }
-    int Sm_eff = ((max_pos + 1 + 63) / 64) * 64;
+    const int Sm_graph =
+        (im.pair_kv_window > 0 && im.pair_kv_window < im.max_seq) ? im.pair_kv_window : im.max_seq;
+    const bool dev_argmax_req = want_argmax && !want_logits;
+    const bool use_mtp_graph = im.mtp_graph && im.graph_active && !kv_only && need_head &&
+                               dev_argmax_req && !im.argmax_dev_disabled.load() &&
+                               (max_pos < Sm_graph);
+    int Sm_eff = use_mtp_graph ? Sm_graph : (((max_pos + 1 + 63) / 64) * 64);
     if (Sm_eff < 64) Sm_eff = 64;
     if (Sm_eff > im.max_seq) Sm_eff = im.max_seq;
+    if (use_mtp_graph) {
+        if (Sm_eff < im.max_seq) {
+            for (int lkh = 0; lkh < im.nkv_local; ++lkh) {
+                for (int g = 0; g < G; ++g) {
+                    const int32_t base = (lkh * im.slots + slots[static_cast<size_t>(g)]) *
+                                         im.max_seq;
+                    int32_t* dst = im.kv_gather_idx_win_host.data() +
+                                   (static_cast<size_t>(lkh) * static_cast<size_t>(G) +
+                                    static_cast<size_t>(g)) *
+                                       static_cast<size_t>(Sm_eff);
+                    for (int sp = 0; sp < Sm_eff; ++sp) dst[sp] = base + sp;
+                }
+            }
+        } else {
+            for (int lkh = 0; lkh < im.nkv_local; ++lkh) {
+                for (int g = 0; g < G; ++g) {
+                    im.kv_gather_idx_host[static_cast<size_t>(lkh) * static_cast<size_t>(G) +
+                                          static_cast<size_t>(g)] =
+                        lkh * im.slots + slots[static_cast<size_t>(g)];
+                }
+            }
+        }
+    }
     const float neg = -1.0e9f;
     const TensorView* emb = im.tensor_of("token_embd.weight");
     if (im.tmp_row_f32.size() < static_cast<size_t>(im.H))
@@ -8043,6 +8189,17 @@ void DeviceQwen4Executor::Impl::mtp_cells_batch_impl(
                            static_cast<size_t>(G) * static_cast<size_t>(im.G_q) *
                                static_cast<size_t>(Sm_eff) * 4u,
                            st);
+        const bool gather_ok =
+            !use_mtp_graph ||
+            (Sm_eff < im.max_seq
+                 ? rs.kv_gather_idx_win_i32.copy_h2d_async(
+                       im.kv_gather_idx_win_host.data(),
+                       static_cast<size_t>(im.nkv_local) * static_cast<size_t>(G) *
+                           static_cast<size_t>(Sm_eff) * 4u,
+                       st)
+                 : rs.kv_gather_idx_i32.copy_h2d_async(
+                       im.kv_gather_idx_host.data(),
+                       static_cast<size_t>(im.nkv_local) * static_cast<size_t>(G) * 4u, st));
         if (!rs.mtp_multi_stage.copy_h2d_async(
                 im.mtp_multi_host.data(),
                 static_cast<size_t>(G) * static_cast<size_t>(im.W) * 2u, st) ||
@@ -8054,7 +8211,7 @@ void DeviceQwen4Executor::Impl::mtp_cells_batch_impl(
                 static_cast<size_t>(G) * static_cast<size_t>(im.hd_q) *
                     static_cast<size_t>(im.hd_q) * 2u,
                 st) ||
-            !mask_ok ||
+            !mask_ok || !gather_ok ||
             !rs.kv_idx_i32.copy_h2d_async(
                 im.kv_idx_host.data(),
                 static_cast<size_t>(G) * static_cast<size_t>(im.nkv_local) * 3u * 4u, st)) {
@@ -8068,6 +8225,7 @@ void DeviceQwen4Executor::Impl::mtp_cells_batch_impl(
             }
             rs.prof[32] += stage_pre + (now_ms() - st_l0);
         }
+        if (use_mtp_graph) return;
         int fstack = 0;
         if (!im.mtp_cell_body_batch(rs, r, G, slots.data(), kv_only, Sm_eff, st,
                                     im.tp.workspace(r), fstack)) {
@@ -8157,6 +8315,126 @@ void DeviceQwen4Executor::Impl::mtp_cells_batch_impl(
         }
     });
     im.check_errors("mtp_cells_batch");
+    if (use_mtp_graph) {
+        // Phase 12A: lazy capture & replay of dynamic-slot MTP draft ACLGraph
+        // (body + lm_head + topk(k=2) in one graph; KV writes at cell_positions
+        // are idempotent so no state snapshot/restore is needed).
+        bool need_capture = false;
+        for (int r = 0; r < im.world; ++r) {
+            if (im.ranks[r] && (!im.ranks[r]->graphM_valid ||
+                                im.ranks[r]->graphM_G != G ||
+                                im.ranks[r]->graphM_Sm != Sm_eff))
+                need_capture = true;
+        }
+        if (need_capture) {
+            im.tp.run_all([&](int r) {
+                RankState& rs = *im.ranks[r];
+                if (rs.err) return;
+                aclrtStream st = im.tp.stream(r);
+                if (rs.graphM_valid) {
+                    rs.graphM.destroy();
+                    rs.graphM_valid = false;
+                    rs.graphM_G = 0;
+                    rs.graphM_Sm = 0;
+                }
+                int fstack = 0;
+                if (!im.mtp_cell_body_batch(rs, r, G, slots.data(), false, Sm_eff, st,
+                                            im.tp.workspace(r), fstack, true) ||
+                    !im.matmul_run(rs, st, im.tp.workspace(r), rs.head, rs.mtp_sample.ptr(),
+                                   rs.logits_local.ptr(), G) ||
+                    !op_topk_last(st, im.tp.workspace(r), rs.logits_local.ptr(),
+                                  rs.logits_topk_val.ptr(), rs.logits_topk_idx.ptr(), G,
+                                  rs.vocab_l, 2, ACL_FLOAT16)) {
+                    rs.err = true;
+                    return;
+                }
+                if (aclrtSynchronizeStream(st) != ACL_SUCCESS)
+                    im.fail(rs, "mtp graph warmup sync");
+            });
+            im.check_errors("mtp graph warmup");
+            const double t_cap0 = now_ms();
+            im.tp.run_all([&](int r) {
+                RankState& rs = *im.ranks[r];
+                if (rs.err) return;
+                g_op_launches = 0;
+                if (!rs.graphM.begin_capture(im.tp.stream(r)))
+                    im.fail(rs, "mtp graph begin_capture");
+            });
+            im.check_errors("mtp graph begin_capture");
+            im.tp.run_all([&](int r) {
+                RankState& rs = *im.ranks[r];
+                if (rs.err) return;
+                aclrtStream st = im.tp.stream(r);
+                int fstack = 0;
+                if (!im.mtp_cell_body_batch(rs, r, G, slots.data(), false, Sm_eff, st,
+                                            im.tp.workspace(r), fstack, true) ||
+                    !im.matmul_run(rs, st, im.tp.workspace(r), rs.head, rs.mtp_sample.ptr(),
+                                   rs.logits_local.ptr(), G) ||
+                    !op_topk_last(st, im.tp.workspace(r), rs.logits_local.ptr(),
+                                  rs.logits_topk_val.ptr(), rs.logits_topk_idx.ptr(), G,
+                                  rs.vocab_l, 2, ACL_FLOAT16)) {
+                    rs.err = true;
+                }
+            });
+            im.check_errors("mtp graph capture body");
+            im.tp.run_all([&](int r) {
+                RankState& rs = *im.ranks[r];
+                if (rs.err) return;
+                if (!rs.graphM.end_capture(im.tp.stream(r))) {
+                    im.fail(rs, "mtp graph end_capture");
+                    return;
+                }
+                rs.captured_opsM = g_op_launches;
+                rs.graphM_G = G;
+                rs.graphM_Sm = Sm_eff;
+                rs.graphM_valid = true;
+            });
+            im.check_errors("mtp graph end_capture");
+            LOG_INFO(std::string("qwen4_device: mtp-") + std::to_string(G) +
+                     " (G=" + std::to_string(G) + ", Sm=" + std::to_string(Sm_eff) +
+                     ") ACLGraph captured per rank in " +
+                     std::to_string(static_cast<long long>(now_ms() - t_cap0)) + " ms, " +
+                     std::to_string(im.ranks[0] ? im.ranks[0]->captured_opsM : 0ull) +
+                     " device op launches");
+        }
+        im.tp.run_all([&](int r) {
+            RankState& rs = *im.ranks[r];
+            if (rs.err) return;
+            aclrtStream st = im.tp.stream(r);
+            rs.argmax_call_ok = false;
+            rs.argmax_full_copied = false;
+            if (!rs.graphM.replay(st)) {
+                im.fail(rs, "mtp graph replay");
+                return;
+            }
+            if (want_outputs) {
+                if (!rs.mtp_sample.copy_d2h_async(
+                        rs.host_mtp_sample_h.data(),
+                        static_cast<size_t>(G) * static_cast<size_t>(im.H) * 2u, st) ||
+                    !rs.mtp_stack[0].copy_d2h_async(
+                        rs.host_mtp_multi_h.data(),
+                        static_cast<size_t>(G) * static_cast<size_t>(im.W) * 2u, st)) {
+                    im.fail(rs, "mtp graph d2h");
+                    return;
+                }
+            }
+            if (!rs.logits_topk_val.copy_d2h_async(
+                    rs.host_logits_topk_val.data(),
+                    static_cast<size_t>(G) * 2u * 2u, st) ||
+                !rs.logits_topk_idx.copy_d2h_async(
+                    rs.host_logits_topk_idx.data(),
+                    static_cast<size_t>(G) * 2u * 8u, st)) {
+                im.fail(rs, "mtp graph topk d2h");
+                return;
+            }
+            if (aclrtSynchronizeStream(st) != ACL_SUCCESS) {
+                im.fail(rs, "mtp graph replay sync");
+                return;
+            }
+            rs.argmax_call_ok = true;
+        });
+        im.check_errors("mtp graph replay");
+    }
     if (im.profile && im.ranks[0]) {
         const RankState& rs0 = *im.ranks[0];
         im.last_prof.mtp_eh_ms += rs0.prof[22];
