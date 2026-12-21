@@ -2100,6 +2100,13 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
     const size_t sc_elems = static_cast<size_t>(G_q) * static_cast<size_t>(max_seq);
     const int Npad = ((Rr + S + 15) / 16) * 16;
     const size_t BT = static_cast<size_t>(kMaxBatch);
+    // Size the 6 temporary QSA score/prob buffers for kAttnTileRows (64) at full
+    // max_seq rather than BT (512). At TP=2 / max_seq=131072 this saves ~7.9 GiB
+    // per chip; at runtime qsa_forward_core_rows / qsa_forward_core_T tile
+    // automatically when G*steps*Gq*Sm exceeds this capacity (zero tiling for
+    // Sm <= 16384 at chunk=512).
+    const size_t kAttnTileRows = std::min<size_t>(BT, 64u);
+    const size_t sc_tile_elems = sc_elems * kAttnTileRows;
     A16(rs.xn_unit, static_cast<size_t>(W) * BT);
     A16(rs.xn, static_cast<size_t>(W) * BT);
     A16(rs.hc_down_out, static_cast<size_t>(Npad) * BT);
@@ -2142,11 +2149,11 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
     A16(rs.q_norm_in, static_cast<size_t>(qdim_l) * BT);
     A16(rs.k_norm_in, static_cast<size_t>(kvdim_l) * BT);
     A16(rs.v_scatter_b, static_cast<size_t>(kvdim_l) * BT);
-    A16(rs.scores_f16, sc_elems * BT);
-    A16(rs.scores_s, sc_elems * BT);
-    A32(rs.scores_f32, sc_elems * BT);
-    A32(rs.probs_f32, sc_elems * BT);
-    A16(rs.probs_f16, sc_elems * BT);
+    A16(rs.scores_f16, sc_tile_elems);
+    A16(rs.scores_s, sc_tile_elems);
+    A32(rs.scores_f32, sc_tile_elems);
+    A32(rs.probs_f32, sc_tile_elems);
+    A16(rs.probs_f16, sc_tile_elems);
     A16(rs.attn_b, static_cast<size_t>(qdim_l) * BT);
     A16(rs.qsa_gate_sig, static_cast<size_t>(qdim_l) * BT);
     A16(rs.attn_gated, static_cast<size_t>(qdim_l) * BT);
@@ -2162,7 +2169,7 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
     A32(rs.attn_mask_dev, sc_elems * BT);
     if (!rs.kv_idx_i32.alloc(static_cast<size_t>(nkv_l) * 3u * 4u * BT))
         throw std::runtime_error("alloc failed");
-    A32(rs.scores_masked_f32, sc_elems * BT);
+    A32(rs.scores_masked_f32, sc_tile_elems);
 
     // Phase 4 device PLE buffers (used when W4A8 path is active)
     if (ple_enabled && rs.moe_w4a8) {
@@ -3115,28 +3122,40 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const Q
             kptr = rs.row_kv_k.ptr();
             vptr = rs.row_kv_v.ptr();
         }
-        const int64_t Mrows = static_cast<int64_t>(Tb) * Gq;
-        if (!op_bmm(st, ws, rs.q_rope_b.ptr(), kptr, rs.scores_f16.ptr(), 1, Mrows, hd,
-                    S, true, ACL_FLOAT16))
-            return fail(rs, "bmm(scores T2)");
-        if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), {Mrows, S},
-                     ACL_FLOAT16))
-            return fail(rs, "op_muls(scores T2)");
-        if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(), ACL_FLOAT,
-                     {Mrows, S}))
-            return fail(rs, "op_cast(scores T2)");
-        if (!op_add(st, ws, rs.scores_f32.ptr(), rs.attn_mask_dev.ptr(),
-                    rs.scores_masked_f32.ptr(), {Mrows, S}, ACL_FLOAT))
-            return fail(rs, "op_add(attn mask T2)");
-        if (!op_softmax_last(st, ws, rs.scores_masked_f32.ptr(), rs.probs_f32.ptr(),
-                             {Mrows, S}, ACL_FLOAT))
-            return fail(rs, "op_softmax(scores T2)");
-        if (!op_cast(st, ws, rs.probs_f32.ptr(), ACL_FLOAT, rs.probs_f16.ptr(), ACL_FLOAT16,
-                     {Mrows, S}))
-            return fail(rs, "op_cast(probs T2)");
-        if (!op_bmm(st, ws, rs.probs_f16.ptr(), vptr, rs.attn_b.ptr(), 1, Mrows, S, hd,
-                    false, ACL_FLOAT16))
-            return fail(rs, "bmm(pv T2)");
+        const size_t cap = rs.scores_f16.bytes() / 2u;
+        const int tile_t = std::max(
+            1, static_cast<int>(cap / (static_cast<size_t>(Gq) * static_cast<size_t>(S))));
+        for (int t0 = 0; t0 < Tb; t0 += tile_t) {
+            const int t_cur = std::min(tile_t, Tb - t0);
+            const int64_t Mrows = static_cast<int64_t>(t_cur) * Gq;
+            const int64_t qoff = static_cast<int64_t>(t0) * qdim_l;
+            void* qptr = off16(rs.q_rope_b.ptr(), qoff);
+            void* aptr = off16(rs.attn_b.ptr(), qoff);
+            uint8_t* mptr = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
+                            static_cast<size_t>(t0) * static_cast<size_t>(Gq) *
+                                static_cast<size_t>(S) * 4u;
+            if (!op_bmm(st, ws, qptr, kptr, rs.scores_f16.ptr(), 1, Mrows, hd,
+                        S, true, ACL_FLOAT16))
+                return fail(rs, "bmm(scores T2)");
+            if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), {Mrows, S},
+                         ACL_FLOAT16))
+                return fail(rs, "op_muls(scores T2)");
+            if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(), ACL_FLOAT,
+                         {Mrows, S}))
+                return fail(rs, "op_cast(scores T2)");
+            if (!op_add(st, ws, rs.scores_f32.ptr(), mptr,
+                        rs.scores_masked_f32.ptr(), {Mrows, S}, ACL_FLOAT))
+                return fail(rs, "op_add(attn mask T2)");
+            if (!op_softmax_last(st, ws, rs.scores_masked_f32.ptr(), rs.probs_f32.ptr(),
+                                 {Mrows, S}, ACL_FLOAT))
+                return fail(rs, "op_softmax(scores T2)");
+            if (!op_cast(st, ws, rs.probs_f32.ptr(), ACL_FLOAT, rs.probs_f16.ptr(), ACL_FLOAT16,
+                         {Mrows, S}))
+                return fail(rs, "op_cast(probs T2)");
+            if (!op_bmm(st, ws, rs.probs_f16.ptr(), vptr, aptr, 1, Mrows, S, hd,
+                        false, ACL_FLOAT16))
+                return fail(rs, "bmm(pv T2)");
+        }
     } else {
         for (int t = 0; t < Tb; ++t) {
             const int64_t qoff = static_cast<int64_t>(t) * qdim_l;
@@ -6442,8 +6461,11 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
         }
     }
     prof_mark(rs, st, 12, pprev);  // qsa KV scatter + gather
-    if (nkv_l == 1 && G > 1) {
-        // Phase 8-B: batch all G groups (each steps*Gq rows) into one chain.
+    const size_t sc_cap = rs.scores_f16.bytes() / 2u;
+    const size_t sc_need = static_cast<size_t>(G) * static_cast<size_t>(steps) *
+                           static_cast<size_t>(Gq) * static_cast<size_t>(Sm);
+    if (nkv_l == 1 && G > 1 && sc_need <= sc_cap) {
+        // Phase 8-B: batch all G groups (each steps*Gq rows) into one chain when it fits.
         const int64_t G64 = G, M64 = static_cast<int64_t>(steps) * Gq,
                       Sm64 = Sm, H64 = hd;
         const std::vector<int64_t> dims3 = {G64, M64, Sm64};
@@ -6470,36 +6492,42 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                     G64, M64, Sm64, H64, false, ACL_FLOAT16))
             return fail(rs, "bmm(pv rows)");
     } else if (nkv_l == 1) {
+        const int tile_steps = std::max(
+            1, static_cast<int>(sc_cap / (static_cast<size_t>(Gq) * static_cast<size_t>(Sm))));
         for (int g = 0; g < G; ++g) {
-            const int64_t Mrows = static_cast<int64_t>(steps) * Gq;
-            const int64_t qoff = static_cast<int64_t>(g) * steps * qdim_l;
-            void* qgrp = off16(rs.q_rope_b.ptr(), qoff);
             const void* krow = off16(rs.row_kv_k.ptr(), static_cast<int64_t>(g) * kv_cols);
             const void* vrow = off16(rs.row_kv_v.ptr(), static_cast<int64_t>(g) * kv_cols);
-            uint8_t* mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
-                              static_cast<size_t>(g) * static_cast<size_t>(steps) *
-                                  static_cast<size_t>(Gq) * static_cast<size_t>(Sm) * 4u;
-            if (!op_bmm(st, ws, qgrp, const_cast<void*>(krow), rs.scores_f16.ptr(), 1, Mrows,
-                        hd, Sm, true, ACL_FLOAT16))
-                return fail(rs, "bmm(scores rows)");
-            if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), {Mrows, Sm},
-                         ACL_FLOAT16))
-                return fail(rs, "op_muls(scores rows)");
-            if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
-                         ACL_FLOAT, {Mrows, Sm}))
-                return fail(rs, "op_cast(scores rows)");
-            if (!op_add(st, ws, rs.scores_f32.ptr(), mask_g, rs.scores_masked_f32.ptr(),
-                        {Mrows, Sm}, ACL_FLOAT))
-                return fail(rs, "op_add(attn mask rows)");
-            if (!op_softmax_last(st, ws, rs.scores_masked_f32.ptr(), rs.probs_f32.ptr(),
-                                 {Mrows, Sm}, ACL_FLOAT))
-                return fail(rs, "op_softmax(scores rows)");
-            if (!op_cast(st, ws, rs.probs_f32.ptr(), ACL_FLOAT, rs.probs_f16.ptr(),
-                         ACL_FLOAT16, {Mrows, Sm}))
-                return fail(rs, "op_cast(probs rows)");
-            if (!op_bmm(st, ws, rs.probs_f16.ptr(), const_cast<void*>(vrow),
-                        off16(rs.attn_b.ptr(), qoff), 1, Mrows, Sm, hd, false, ACL_FLOAT16))
-                return fail(rs, "bmm(pv rows)");
+            for (int s0 = 0; s0 < steps; s0 += tile_steps) {
+                const int s_cur = std::min(tile_steps, steps - s0);
+                const int64_t Mrows = static_cast<int64_t>(s_cur) * Gq;
+                const int64_t qoff = (static_cast<int64_t>(g) * steps + s0) * qdim_l;
+                void* qgrp = off16(rs.q_rope_b.ptr(), qoff);
+                uint8_t* mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
+                                  (static_cast<size_t>(g) * static_cast<size_t>(steps) +
+                                   static_cast<size_t>(s0)) *
+                                      static_cast<size_t>(Gq) * static_cast<size_t>(Sm) * 4u;
+                if (!op_bmm(st, ws, qgrp, const_cast<void*>(krow), rs.scores_f16.ptr(), 1, Mrows,
+                            hd, Sm, true, ACL_FLOAT16))
+                    return fail(rs, "bmm(scores rows)");
+                if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), {Mrows, Sm},
+                             ACL_FLOAT16))
+                    return fail(rs, "op_muls(scores rows)");
+                if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
+                             ACL_FLOAT, {Mrows, Sm}))
+                    return fail(rs, "op_cast(scores rows)");
+                if (!op_add(st, ws, rs.scores_f32.ptr(), mask_g, rs.scores_masked_f32.ptr(),
+                            {Mrows, Sm}, ACL_FLOAT))
+                    return fail(rs, "op_add(attn mask rows)");
+                if (!op_softmax_last(st, ws, rs.scores_masked_f32.ptr(), rs.probs_f32.ptr(),
+                                     {Mrows, Sm}, ACL_FLOAT))
+                    return fail(rs, "op_softmax(scores rows)");
+                if (!op_cast(st, ws, rs.probs_f32.ptr(), ACL_FLOAT, rs.probs_f16.ptr(),
+                             ACL_FLOAT16, {Mrows, Sm}))
+                    return fail(rs, "op_cast(probs rows)");
+                if (!op_bmm(st, ws, rs.probs_f16.ptr(), const_cast<void*>(vrow),
+                            off16(rs.attn_b.ptr(), qoff), 1, Mrows, Sm, hd, false, ACL_FLOAT16))
+                    return fail(rs, "bmm(pv rows)");
+            }
         }
     } else {
         for (int rr = 0; rr < R; ++rr) {
