@@ -4806,12 +4806,13 @@ void DeviceQwen4Executor::Impl::fill_embed_host(int token, uint16_t* dst) {
     if (!emb) throw std::runtime_error("qwen4_device: missing token_embd.weight");
     int id = token;
     if (id < 0 || id >= vocab_total) id = 0;
-    if (tmp_row_f32.size() < static_cast<size_t>(H)) {
-        tmp_row_f32.resize(static_cast<size_t>(H));
+    thread_local std::vector<float> row_f32;
+    if (row_f32.size() < static_cast<size_t>(H)) {
+        row_f32.resize(static_cast<size_t>(H));
     }
-    emb->row_f32_into(static_cast<int64_t>(id), tmp_row_f32.data());
+    emb->row_f32_into(static_cast<int64_t>(id), row_f32.data());
     for (int d = 0; d < H; ++d) {
-        const uint16_t h = f2h(tmp_row_f32[static_cast<size_t>(d)]);
+        const uint16_t h = f2h(row_f32[static_cast<size_t>(d)]);
         for (int s = 0; s < S; ++s) dst[static_cast<size_t>(s) * H + d] = h;
     }
 }
@@ -6687,6 +6688,11 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
         const int tile_steps = std::max(
             1, static_cast<int>(sc_cap / row_mask_elems));
         const float neg_mask = -1.0e9f;
+        // Pre-scale Q once out-of-place into dead q_norm_b scratch instead of
+        // scaling the huge [Mrows, Sm] scores_f16 tensor on every tile.
+        if (!op_muls(st, ws, rs.q_rope_b.ptr(), scale, rs.q_norm_b.ptr(),
+                     {static_cast<int64_t>(R), qdim_l}, ACL_FLOAT16))
+            return fail(rs, "op_muls(q prescale rows)");
         for (int g = 0; g < G; ++g) {
             const void* krow = off16(rs.row_kv_k.ptr(), static_cast<int64_t>(g) * kv_cols);
             const void* vrow = off16(rs.row_kv_v.ptr(), static_cast<int64_t>(g) * kv_cols);
@@ -6694,11 +6700,13 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                 const int s_cur = std::min(tile_steps, steps - s0);
                 const int64_t Mrows = static_cast<int64_t>(s_cur) * Gq;
                 const int64_t qoff = (static_cast<int64_t>(g) * steps + s0) * qdim_l;
-                void* qgrp = off16(rs.q_rope_b.ptr(), qoff);
+                void* qgrp = off16(rs.q_norm_b.ptr(), qoff);
                 uint8_t* mask_g = nullptr;
                 if (mask_tiled) {
                     const int row_base = g * steps + s0;
-                    const size_t tile_elems = static_cast<size_t>(s_cur) * row_mask_elems;
+                    // Store only 1 causal mask row per step ([s_cur, 1, Sm]); broadcast
+                    // across all Gq heads in op_add_v (8x less fill & H2D bandwidth).
+                    const size_t tile_elems = static_cast<size_t>(s_cur) * static_cast<size_t>(Sm);
                     const size_t tile_bytes = tile_elems * 4u;
                     // 2-slot device cache: keeps slot 0 pinned to (g=0,s0=0) and slot 1
                     // for the tail tile so all 11 QSA layers reuse both tiles (2 vs 22 H2D).
@@ -6725,16 +6733,11 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                             const int pos = rows_pos_host[static_cast<size_t>(row_base + rr)];
                             const int upto = (pos < Sm) ? pos : Sm - 1;
                             float* md = rs.attn_mask_tile_host.data() +
-                                        static_cast<size_t>(rr) * row_mask_elems;
+                                        static_cast<size_t>(rr) * static_cast<size_t>(Sm);
                             const size_t n_valid = static_cast<size_t>(upto + 1);
                             const size_t n_masked = static_cast<size_t>(Sm - (upto + 1));
                             std::memset(md, 0, n_valid * sizeof(float));
                             if (n_masked > 0) std::fill_n(md + n_valid, n_masked, neg_mask);
-                            const size_t row_bytes = static_cast<size_t>(Sm) * sizeof(float);
-                            for (int gq = 1; gq < Gq; ++gq) {
-                                std::memcpy(md + static_cast<size_t>(gq) * static_cast<size_t>(Sm),
-                                            md, row_bytes);
-                            }
                         }
                         if (aclrtMemcpy(dst_dev.ptr(), dst_dev.bytes(),
                                         rs.attn_mask_tile_host.data(), tile_bytes,
@@ -6755,15 +6758,20 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                 if (!op_bmm(st, ws, qgrp, const_cast<void*>(krow), rs.scores_f16.ptr(), 1, Mrows,
                             hd, Sm, true, ACL_FLOAT16))
                     return fail(rs, "bmm(scores rows)");
-                if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), {Mrows, Sm},
-                             ACL_FLOAT16))
-                    return fail(rs, "op_muls(scores rows)");
-                if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
+                if (!op_cast(st, ws, rs.scores_f16.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
                              ACL_FLOAT, {Mrows, Sm}))
                     return fail(rs, "op_cast(scores rows)");
-                if (!op_add(st, ws, rs.scores_f32.ptr(), mask_g, rs.scores_masked_f32.ptr(),
-                            {Mrows, Sm}, ACL_FLOAT))
-                    return fail(rs, "op_add(attn mask rows)");
+                if (mask_tiled) {
+                    const std::vector<int64_t> sc3 = {static_cast<int64_t>(s_cur), Gq, Sm};
+                    if (!op_add_v(st, ws, nd_dense(rs.scores_f32.ptr(), sc3),
+                                  nd_dense(mask_g, {static_cast<int64_t>(s_cur), 1, Sm}),
+                                  nd_dense(rs.scores_masked_f32.ptr(), sc3), ACL_FLOAT))
+                        return fail(rs, "op_add(attn mask tiled rows)");
+                } else {
+                    if (!op_add(st, ws, rs.scores_f32.ptr(), mask_g, rs.scores_masked_f32.ptr(),
+                                {Mrows, Sm}, ACL_FLOAT))
+                        return fail(rs, "op_add(attn mask rows)");
+                }
                 if (!op_softmax_last(st, ws, rs.scores_masked_f32.ptr(), rs.probs_f32.ptr(),
                                      {Mrows, Sm}, ACL_FLOAT))
                     return fail(rs, "op_softmax(scores rows)");
@@ -6960,38 +6968,45 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
                                                   bool need_ple, int Sm_eff) {
     const int hd2 = hd_q * hd_q;
     const float neg = -1.0e9f;
-    for (int g = 0; g < G; ++g) {
+    const int R_all = G * steps;
+    #pragma omp parallel for schedule(static) if(R_all >= 32)
+    for (int rr = 0; rr < R_all; ++rr) {
+        const int g = rr / steps;
+        const int t = rr % steps;
         const int slot = slotv[static_cast<size_t>(g)];
-        std::vector<int> hist;
-        if (need_ple && ple_enabled) hist = slot_seq_ids[static_cast<size_t>(slot)];
-        for (int t = 0; t < steps; ++t) {
-            const int rr = g * steps + t;
-            const int token = tokens[static_cast<size_t>(rr)];
-            const int pos = positions[static_cast<size_t>(rr)];
-            fill_embed_slot_pos(slot, pos, token,
-                                embed_host.data() + static_cast<size_t>(rr) * static_cast<size_t>(W));
-            fill_rope_host(pos, rope_host.data() + static_cast<size_t>(rr) *
-                                        static_cast<size_t>(hd2));
-            for (int h = 0; h < nkv_local; ++h) {
-                int32_t* idx = kv_idx_host.data() +
-                               static_cast<size_t>(rr) * static_cast<size_t>(nkv_local) * 3u +
-                               static_cast<size_t>(h) * 3u;
-                idx[0] = h;
-                idx[1] = slot;
-                idx[2] = pos;
-            }
-            if (need_ple && ple_enabled) {
+        const int token = tokens[static_cast<size_t>(rr)];
+        const int pos = positions[static_cast<size_t>(rr)];
+        fill_embed_slot_pos(slot, pos, token,
+                            embed_host.data() + static_cast<size_t>(rr) * static_cast<size_t>(W));
+        fill_rope_host(pos, rope_host.data() + static_cast<size_t>(rr) *
+                                    static_cast<size_t>(hd2));
+        for (int h = 0; h < nkv_local; ++h) {
+            int32_t* idx = kv_idx_host.data() +
+                           static_cast<size_t>(rr) * static_cast<size_t>(nkv_local) * 3u +
+                           static_cast<size_t>(h) * 3u;
+            idx[0] = h;
+            idx[1] = slot;
+            idx[2] = pos;
+        }
+        // Step-major slot index layout for the per-step GDN batches:
+        // index t*G + g = slot_g (the t=0 slice is group-ordered and is
+        // also what the multi-token conv cache-index call consumes).
+        const int step_idx = t * G + g;
+        gconv_idx_host[static_cast<size_t>(step_idx)] = slot;
+        gdn_sidx_host[static_cast<size_t>(step_idx)] = slot;
+    }
+    if (need_ple && ple_enabled) {
+        for (int g = 0; g < G; ++g) {
+            const int slot = slotv[static_cast<size_t>(g)];
+            std::vector<int> hist = slot_seq_ids[static_cast<size_t>(slot)];
+            for (int t = 0; t < steps; ++t) {
+                const int rr = g * steps + t;
+                const int token = tokens[static_cast<size_t>(rr)];
                 fill_ple_host(token, hist,
                               ple_emb_host.data() + static_cast<size_t>(rr) *
                                                        static_cast<size_t>(H));
                 hist.push_back(token);
             }
-            // Step-major slot index layout for the per-step GDN batches:
-            // index t*G + g = slot_g (the t=0 slice is group-ordered and is
-            // also what the multi-token conv cache-index call consumes).
-            const int step_idx = t * G + g;
-            gconv_idx_host[static_cast<size_t>(step_idx)] = slot;
-            gdn_sidx_host[static_cast<size_t>(step_idx)] = slot;
         }
     }
     // Parallel causal attention mask fill: build gq=0 once via memset/fill_n,
