@@ -6684,7 +6684,7 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
         }
     } else if (nkv_l == 1) {
         const size_t row_mask_elems = static_cast<size_t>(Gq) * static_cast<size_t>(Sm);
-        const bool mask_tiled = (sc_need > attn_mask_host.size());
+        const bool mask_tiled = (sc_need > attn_mask_host.size()) || (G == 1 && steps >= 32);
         const int tile_steps = std::max(
             1, static_cast<int>(sc_cap / row_mask_elems));
         const float neg_mask = -1.0e9f;
@@ -7026,7 +7026,8 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
     }
     const size_t mask_need_elems = static_cast<size_t>(R_mask) * static_cast<size_t>(G_q) *
                                    static_cast<size_t>(Sm_eff);
-    const bool mask_fits_upfront = (mask_need_elems <= attn_mask_host.size());
+    const bool mask_1head_tiled = (G == 1 && nkv_local == 1 && steps >= 32);
+    const bool mask_fits_upfront = !mask_1head_tiled && (mask_need_elems <= attn_mask_host.size());
     if (mask_fits_upfront) {
         #pragma omp parallel for schedule(static) if(R_mask >= 8 && Sm_eff >= 256)
         for (int rr = 0; rr < R_mask; ++rr) {
@@ -7266,7 +7267,8 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
                 static_cast<size_t>(R) * static_cast<size_t>(hd_q) *
                     static_cast<size_t>(hd_q) * 2u,
                 st) ||
-            ((static_cast<size_t>(R) * static_cast<size_t>(G_q) *
+            (!(G == 1 && nkv_local == 1 && steps >= 32) &&
+             (static_cast<size_t>(R) * static_cast<size_t>(G_q) *
                   static_cast<size_t>(Sm_eff) <= attn_mask_host.size()) &&
              !rs.attn_mask_dev.copy_h2d_async(
                  attn_mask_host.data(),
