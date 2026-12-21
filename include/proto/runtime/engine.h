@@ -47,6 +47,9 @@ struct EngineOptions {
     // KV cache quantization dtype ("fp16" | "int8" | "rk8v4" | "sk4v4" | "sk4v2" | "sk2v2").
     // Empty = PROTO_KV_DTYPE env or "fp16".
     std::string kv_dtype;
+    // PLE n-gram embedding table placement ("auto" | "ram" | "ssd").
+    // Empty = PROTO_PLE_BACKEND env or "auto".
+    std::string ple_backend;
     // Device tuning overrides (-1 = use env/default).
     int tp = -1;
     int aclgraph = -1;

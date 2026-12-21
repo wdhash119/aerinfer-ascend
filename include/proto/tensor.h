@@ -76,6 +76,8 @@ public:
     }
 
     bool is_quantized() const;
+    const uint8_t* raw_data() const { return raw_; }
+    size_t raw_bytes() const { return capacity_; }
 
 private:
     mutable TensorInfo info_;

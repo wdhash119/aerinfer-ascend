@@ -33,6 +33,7 @@ void usage(const char* argv0) {
         "  --max-seq <n>          max sequence length (alias --ctx-size, default 4096)\n"
         "  --slots <n>            concurrent scheduler slots (default 8; env PROTO_SLOTS)\n"
         "  --kv-dtype <fmt>       fp16 | int8 | rk8v4 | sk4v4 | sk4v2 | sk2v2 (default fp16)\n"
+        "  --ple-backend <mode>   auto | ram | ssd (PLE table placement, default auto)\n"
         "  --spec-k <n>           MTP speculative draft tokens 0..3 (device default 1; 0=off)\n"
         "\n"
         "Default Generation & Reasoning:\n"
@@ -67,6 +68,7 @@ int main(int argc, char** argv) {
     int spec_k = -1;
     int slots = 0;
     std::string kv_dtype;
+    std::string ple_backend;
     std::string model_name = "qwen4";
     std::string api_key;
     bool cors = true;
@@ -98,6 +100,7 @@ int main(int argc, char** argv) {
         else if (arg == "--spec-k") spec_k = std::atoi(next("--spec-k").c_str());
         else if (arg == "--slots") slots = std::atoi(next("--slots").c_str());
         else if (arg == "--kv-dtype") kv_dtype = next("--kv-dtype");
+        else if (arg == "--ple-backend") ple_backend = next("--ple-backend");
         else if (arg == "--model-name") model_name = next("--model-name");
         else if (arg == "--api-key") api_key = next("--api-key");
         else if (arg == "--no-cors") cors = false;
@@ -139,6 +142,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!ple_backend.empty() &&
+        ple_backend != "auto" && ple_backend != "ram" && ple_backend != "ssd") {
+        std::cerr << "error: --ple-backend must be auto, ram, or ssd (got: "
+                  << ple_backend << ")\n";
+        return 1;
+    }
+
     log_set_level(static_cast<LogLevel>(log_level));
 
     try {
@@ -150,6 +160,7 @@ int main(int argc, char** argv) {
         opts.tp = tp;
         opts.aclgraph = aclgraph;
         opts.kv_dtype = kv_dtype;
+        opts.ple_backend = ple_backend;
         if (spec_k >= 0) {
             if (spec_k > 3) spec_k = 3;
             opts.spec_tokens = spec_k;

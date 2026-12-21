@@ -38,6 +38,10 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <vector>
 
 #ifdef _OPENMP
@@ -928,6 +932,7 @@ struct DeviceQwen4Executor::Impl {
             tp.run_all([&](int r) {
                 try {
                     build_rank(r);
+                    tp.workspace(r).freeze();
                 } catch (const std::exception& e) {
                     std::lock_guard<std::mutex> g(emu);
                     if (emsg.empty()) emsg = e.what();
@@ -1117,6 +1122,51 @@ struct DeviceQwen4Executor::Impl {
             static_cast<int>(ple_conv_w.size()) != W * ple_taps) {
             throw std::runtime_error("qwen4_device: unexpected PLE tensor sizes");
         }
+        // Apply PLE table placement policy (auto | ram | ssd).
+        std::string pb = opts.ple_backend.empty() ? "auto" : opts.ple_backend;
+        if (pb != "auto" && pb != "ram" && pb != "ssd") {
+            LOG_WARN("qwen4_device: unknown ple_backend='" + pb + "', falling back to auto");
+            pb = "auto";
+        }
+        const TensorView* ple_tv = weights->tensor("per_layer_token_embd.weight");
+        const size_t ple_bytes = ple_tv ? ple_tv->raw_bytes() : 0;
+#ifdef __linux__
+        if (ple_tv && ple_tv->raw_data() && ple_bytes > 0) {
+            const long pg = ::sysconf(_SC_PAGESIZE);
+            const size_t page_sz = (pg > 0) ? static_cast<size_t>(pg) : 4096u;
+            const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(ple_tv->raw_data());
+            const uintptr_t aligned_addr = raw_addr & ~(static_cast<uintptr_t>(page_sz) - 1u);
+            const size_t aligned_len = static_cast<size_t>(raw_addr - aligned_addr) + ple_bytes;
+            void* mptr = reinterpret_cast<void*>(aligned_addr);
+            if (pb == "ram") {
+                const double t0 = now_ms();
+                ::madvise(mptr, aligned_len, MADV_RANDOM);
+                ::madvise(mptr, aligned_len, MADV_WILLNEED);
+                volatile uint8_t sink = 0;
+                const uint8_t* base = ple_tv->raw_data();
+                const size_t step = page_sz;
+                for (size_t off = 0; off < ple_bytes; off += step) {
+                    sink ^= base[off];
+                }
+                (void)sink;
+                const double ms = now_ms() - t0;
+                LOG_INFO("qwen4_device: PLE backend=ram bytes=" +
+                         std::to_string(ple_bytes >> 20) + "MB prefault_ms=" +
+                         std::to_string(static_cast<long long>(ms)));
+            } else if (pb == "ssd") {
+                ::madvise(mptr, aligned_len, MADV_RANDOM);
+                ::madvise(mptr, aligned_len, MADV_DONTNEED);
+                LOG_INFO("qwen4_device: PLE backend=ssd bytes=" +
+                         std::to_string(ple_bytes >> 20) + "MB (MADV_RANDOM + MADV_DONTNEED)");
+            } else {
+                LOG_INFO("qwen4_device: PLE backend=auto bytes=" +
+                         std::to_string(ple_bytes >> 20) + "MB (OS mmap page cache)");
+            }
+        }
+#else
+        LOG_INFO("qwen4_device: PLE backend=" + pb + " bytes=" +
+                 std::to_string(ple_bytes >> 20) + "MB");
+#endif
     }
 
     const TensorView* tensor_of(const std::string& name) const {
@@ -8261,6 +8311,9 @@ DeviceQwen4Options DeviceQwen4Options::from_env() {
     }
     if (const char* e = std::getenv("PROTO_KV_DTYPE")) {
         if (*e) o.kv_dtype = e;
+    }
+    if (const char* e = std::getenv("PROTO_PLE_BACKEND")) {
+        if (*e) o.ple_backend = e;
     }
     return o;
 }

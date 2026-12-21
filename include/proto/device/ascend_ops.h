@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -97,17 +98,36 @@ private:
 
 class DevWorkspace {
 public:
-    bool reserve(size_t bytes) { return mem_.ensure(bytes); }
+    bool reserve(size_t bytes) {
+        if (bytes > mem_.bytes() && frozen_) {
+            throw std::runtime_error(
+                "DevWorkspace::reserve: forbidden mid-run realloc requested=" +
+                std::to_string(bytes) + " capacity=" + std::to_string(mem_.bytes()));
+        }
+        return mem_.ensure(bytes);
+    }
     void* ensure(size_t bytes) {
         if (bytes == 0) return nullptr;
+        if (bytes > mem_.bytes() && frozen_) {
+            throw std::runtime_error(
+                "DevWorkspace::ensure: forbidden mid-run realloc requested=" +
+                std::to_string(bytes) + " capacity=" + std::to_string(mem_.bytes()) +
+                " (preallocate a larger workspace via tp.init/reserve before freeze)");
+        }
         if (!mem_.ensure(bytes)) return nullptr;
         return mem_.ptr();
     }
+    void freeze() { frozen_ = true; }
+    bool is_frozen() const { return frozen_; }
     size_t capacity() const { return mem_.bytes(); }
-    void free() { mem_.free(); }
+    void free() {
+        mem_.free();
+        frozen_ = false;
+    }
 
 private:
     DevMem mem_;
+    bool frozen_ = false;
 };
 
 struct AclTensorPtr {

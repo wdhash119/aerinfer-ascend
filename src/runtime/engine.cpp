@@ -170,6 +170,10 @@ Engine::Engine(const EngineOptions& opts)
             dopts.kv_dtype = opts_.kv_dtype;
             setenv("PROTO_KV_DTYPE", opts_.kv_dtype.c_str(), 1);
         }
+        if (!opts_.ple_backend.empty()) {
+            dopts.ple_backend = opts_.ple_backend;
+            setenv("PROTO_PLE_BACKEND", opts_.ple_backend.c_str(), 1);
+        }
         int want_slots = resolve_slot_count(opts_.slots);
         if (want_slots > 8) want_slots = 8;  // device executor supports up to 8 slots
         dopts.slots = want_slots;

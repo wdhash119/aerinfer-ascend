@@ -159,10 +159,11 @@ struct DeviceQwen4Options {
     int max_seq_len = 4096;   // KV cache / attention capacity per slot
     int slots = 8;            // persistent sequence slots (1..8)
     std::string kv_dtype = "fp16";  // fp16|int8|rk8v4|sk4v4|sk4v2|sk2v2
+    std::string ple_backend = "auto";  // auto (OS mmap cache) | ram (prefault) | ssd (MADV_DONTNEED)
 
     // Reads PROTO_TP / PROTO_DENSE_W8A8 / PROTO_HC_W8A8 / PROTO_OUT_W8A8 /
     // PROTO_SHARED_W8A8 / PROTO_MOE_W4A8 / PROTO_ACLGRAPH /
-    // PROTO_DEVICE_MAX_SEQ / PROTO_SLOTS / PROTO_KV_DTYPE.
+    // PROTO_DEVICE_MAX_SEQ / PROTO_SLOTS / PROTO_KV_DTYPE / PROTO_PLE_BACKEND.
     static DeviceQwen4Options from_env();
 };
 
