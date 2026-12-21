@@ -424,7 +424,8 @@ struct RankState {
     // blocks and per-step GDN compaction buffers.
     DevMem row_kv_k, row_kv_v;  // fp16 [nkv_l*slots, max_seq*hd_q] gathered KV
     DevMem row_kv_i8_tmp;       // int8 [nkv_l*slots, max_seq*hd_q] when kv_i8
-    DevMem row_kv_s_tmp;        // fp16 [nkv_l*slots, max_seq] when kv_i8
+    DevMem row_kv_s_tmp;        // fp16 [nkv_l*slots, max_seq] when kv_i8 (K scale)
+    DevMem row_kv_vs_tmp;       // fp16 [nkv_l*slots, max_seq] when kv_i8 (V scale for read-side scaling)
     DevMem kv_q_i8_tmp;         // int8 [kMaxBatch*nkv_l, hd_q] when kv_i8
     DevMem kv_s_f32_tmp;        // fp32 [kMaxBatch*nkv_l] when kv_i8
     DevMem kv_s_f16_tmp;        // fp16 [kMaxBatch*nkv_l] when kv_i8
@@ -2301,6 +2302,7 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
             A16(rs.kv_s_f16_tmp, max_rows_q);
             Araw(rs.row_kv_i8_tmp, kv_rows * kv_cols);
             A16(rs.row_kv_s_tmp, kv_rows * static_cast<size_t>(max_seq));
+            A16(rs.row_kv_vs_tmp, kv_rows * static_cast<size_t>(max_seq));
         }
         Araw(rs.kv_gather_idx_i32, kv_rows * 4u);
         Araw(rs.kv_gather_idx_win_i32, kv_rows * static_cast<size_t>(max_seq) * 4u);
@@ -3445,10 +3447,26 @@ bool DeviceQwen4Executor::Impl::mtp_qsa_rows(RankState& rs, int r, void* x, int 
         // Phase 12A: dynamic-slot KV gather into row_kv_k/v [nkv_l*G, Sm, hd]
         // so one captured graphM(G, Sm) replays for any slot permutation.
         const int64_t kv_cols = static_cast<int64_t>(Sm) * hd;
+        const bool mtp_read_scale = rs.kv_i8 && (nkv_l == 1 && G > 1);
         if (Sm < max_seq) {
             const int64_t kv_src_rows = static_cast<int64_t>(nkv_l) * nslots * max_seq;
             const int64_t n_win = static_cast<int64_t>(nkv_l) * G * Sm;
-            if (rs.kv_i8) {
+            if (mtp_read_scale) {
+                if (!op_index_select_rows(st, ws, rs.mtp_kv_k.ptr(), kv_src_rows, hd / 2, ACL_FLOAT16,
+                                          rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_i8_tmp.ptr()) ||
+                    !op_index_select_rows(st, ws, rs.mtp_kv_ks.ptr(), kv_src_rows, 1, ACL_FLOAT16,
+                                          rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_s_tmp.ptr()) ||
+                    !op_cast(st, ws, rs.row_kv_i8_tmp.ptr(), ACL_INT8, rs.row_kv_k.ptr(), ACL_FLOAT16,
+                             {n_win, hd}))
+                    return fail(rs, "index_select+cast(mtp kv k win)");
+                if (!op_index_select_rows(st, ws, rs.mtp_kv_v.ptr(), kv_src_rows, hd / 2, ACL_FLOAT16,
+                                          rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_i8_tmp.ptr()) ||
+                    !op_index_select_rows(st, ws, rs.mtp_kv_vs.ptr(), kv_src_rows, 1, ACL_FLOAT16,
+                                          rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_vs_tmp.ptr()) ||
+                    !op_cast(st, ws, rs.row_kv_i8_tmp.ptr(), ACL_INT8, rs.row_kv_v.ptr(), ACL_FLOAT16,
+                             {n_win, hd}))
+                    return fail(rs, "index_select+cast(mtp kv v win)");
+            } else if (rs.kv_i8) {
                 if (!op_index_select_rows(st, ws, rs.mtp_kv_k.ptr(), kv_src_rows, hd / 2, ACL_FLOAT16,
                                           rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_i8_tmp.ptr()) ||
                     !op_index_select_rows(st, ws, rs.mtp_kv_ks.ptr(), kv_src_rows, 1, ACL_FLOAT16,
@@ -3474,7 +3492,22 @@ bool DeviceQwen4Executor::Impl::mtp_qsa_rows(RankState& rs, int r, void* x, int 
         } else {
             const int64_t kv_src_rows = static_cast<int64_t>(nkv_l) * nslots;
             const int64_t n_grp = static_cast<int64_t>(nkv_l) * G;
-            if (rs.kv_i8) {
+            if (mtp_read_scale) {
+                if (!op_index_select_rows(st, ws, rs.mtp_kv_k.ptr(), kv_src_rows, kv_cols / 2, ACL_FLOAT16,
+                                          rs.kv_gather_idx_i32.ptr(), n_grp, rs.row_kv_i8_tmp.ptr()) ||
+                    !op_index_select_rows(st, ws, rs.mtp_kv_ks.ptr(), kv_src_rows, Sm, ACL_FLOAT16,
+                                          rs.kv_gather_idx_i32.ptr(), n_grp, rs.row_kv_s_tmp.ptr()) ||
+                    !op_cast(st, ws, rs.row_kv_i8_tmp.ptr(), ACL_INT8, rs.row_kv_k.ptr(), ACL_FLOAT16,
+                             {n_grp * Sm, hd}))
+                    return fail(rs, "index_select+cast(mtp kv k)");
+                if (!op_index_select_rows(st, ws, rs.mtp_kv_v.ptr(), kv_src_rows, kv_cols / 2, ACL_FLOAT16,
+                                          rs.kv_gather_idx_i32.ptr(), n_grp, rs.row_kv_i8_tmp.ptr()) ||
+                    !op_index_select_rows(st, ws, rs.mtp_kv_vs.ptr(), kv_src_rows, Sm, ACL_FLOAT16,
+                                          rs.kv_gather_idx_i32.ptr(), n_grp, rs.row_kv_vs_tmp.ptr()) ||
+                    !op_cast(st, ws, rs.row_kv_i8_tmp.ptr(), ACL_INT8, rs.row_kv_v.ptr(), ACL_FLOAT16,
+                             {n_grp * Sm, hd}))
+                    return fail(rs, "index_select+cast(mtp kv v)");
+            } else if (rs.kv_i8) {
                 if (!op_index_select_rows(st, ws, rs.mtp_kv_k.ptr(), kv_src_rows, kv_cols / 2, ACL_FLOAT16,
                                           rs.kv_gather_idx_i32.ptr(), n_grp, rs.row_kv_i8_tmp.ptr()) ||
                     !op_index_select_rows(st, ws, rs.mtp_kv_ks.ptr(), kv_src_rows, Sm, ACL_FLOAT16,
@@ -3506,12 +3539,22 @@ bool DeviceQwen4Executor::Impl::mtp_qsa_rows(RankState& rs, int r, void* x, int 
             if (!op_bmm(st, ws, rs.q_rope_b.ptr(), rs.row_kv_k.ptr(), rs.scores_f16.ptr(),
                         G64, M64, H64, Sm64, true, ACL_FLOAT16))
                 return fail(rs, "bmm(scores mtp dyn)");
-            if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), dims3,
-                         ACL_FLOAT16))
-                return fail(rs, "op_muls(scores mtp dyn)");
-            if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
-                         ACL_FLOAT, dims3))
-                return fail(rs, "op_cast(scores mtp dyn)");
+            if (mtp_read_scale) {
+                if (!op_mul(st, ws, rs.scores_f16.ptr(), rs.row_kv_s_tmp.ptr(),
+                            rs.scores_s.ptr(), dims3, {G64, 1, Sm64}, dims3, ACL_FLOAT16) ||
+                    !op_muls(st, ws, rs.scores_s.ptr(), scale, rs.scores_f16.ptr(), dims3,
+                             ACL_FLOAT16) ||
+                    !op_cast(st, ws, rs.scores_f16.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
+                             ACL_FLOAT, dims3))
+                    return fail(rs, "scale+cast(scores mtp dyn)");
+            } else {
+                if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), dims3,
+                             ACL_FLOAT16))
+                    return fail(rs, "op_muls(scores mtp dyn)");
+                if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
+                             ACL_FLOAT, dims3))
+                    return fail(rs, "op_cast(scores mtp dyn)");
+            }
             if (!op_add_v(st, ws, nd_dense(rs.scores_f32.ptr(), dims3),
                           nd_dense(rs.attn_mask_dev.ptr(), dims3),
                           nd_dense(rs.scores_masked_f32.ptr(), dims3), ACL_FLOAT))
@@ -3522,9 +3565,17 @@ bool DeviceQwen4Executor::Impl::mtp_qsa_rows(RankState& rs, int r, void* x, int 
             if (!op_cast(st, ws, rs.probs_f32.ptr(), ACL_FLOAT, rs.probs_f16.ptr(),
                          ACL_FLOAT16, dims3))
                 return fail(rs, "op_cast(probs mtp dyn)");
-            if (!op_bmm(st, ws, rs.probs_f16.ptr(), rs.row_kv_v.ptr(), rs.attn_b.ptr(),
-                        G64, M64, Sm64, H64, false, ACL_FLOAT16))
-                return fail(rs, "bmm(pv mtp dyn)");
+            if (mtp_read_scale) {
+                if (!op_mul(st, ws, rs.probs_f16.ptr(), rs.row_kv_vs_tmp.ptr(),
+                            rs.scores_s.ptr(), dims3, {G64, 1, Sm64}, dims3, ACL_FLOAT16) ||
+                    !op_bmm(st, ws, rs.scores_s.ptr(), rs.row_kv_v.ptr(), rs.attn_b.ptr(),
+                            G64, M64, Sm64, H64, false, ACL_FLOAT16))
+                    return fail(rs, "scale+bmm(pv mtp dyn)");
+            } else {
+                if (!op_bmm(st, ws, rs.probs_f16.ptr(), rs.row_kv_v.ptr(), rs.attn_b.ptr(),
+                            G64, M64, Sm64, H64, false, ACL_FLOAT16))
+                    return fail(rs, "bmm(pv mtp dyn)");
+            }
         } else {
             for (int g = 0; g < G; ++g) {
                 const int64_t qoff = static_cast<int64_t>(g) * qdim_l;
@@ -6498,11 +6549,30 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
         return fail(rs, "scatter kv v rows");
     // Dynamic-slot KV gather into the fixed scratch rows [lkh*G + g, Sm, hd].
     const int64_t kv_cols = static_cast<int64_t>(Sm) * hd;
+    const size_t sc_cap = rs.scores_f16.bytes() / 2u;
+    const size_t sc_need = static_cast<size_t>(G) * static_cast<size_t>(steps) *
+                           static_cast<size_t>(Gq) * static_cast<size_t>(Sm);
+    const bool rows_read_scale = rs.kv_i8 && (nkv_l == 1 && G > 1 && sc_need <= sc_cap && steps <= 8);
     if (Sm < max_seq) {
         // Phase 9B (9.4): windowed KV gather — only fetch positions [0, Sm).
         const int64_t kv_src_rows = static_cast<int64_t>(nkv_l) * nslots * max_seq;
         const int64_t n_win = static_cast<int64_t>(nkv_l) * G * Sm;
-        if (rs.kv_i8) {
+        if (rows_read_scale) {
+            if (!op_index_select_rows(st, ws, kvk.ptr(), kv_src_rows, hd / 2, ACL_FLOAT16,
+                                      rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_i8_tmp.ptr()) ||
+                !op_index_select_rows(st, ws, rs.cur_kv_ks->ptr(), kv_src_rows, 1, ACL_FLOAT16,
+                                      rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_s_tmp.ptr()) ||
+                !op_cast(st, ws, rs.row_kv_i8_tmp.ptr(), ACL_INT8, rs.row_kv_k.ptr(), ACL_FLOAT16,
+                         {n_win, hd}))
+                return fail(rs, "index_select+cast(kv k win rows)");
+            if (!op_index_select_rows(st, ws, kvv.ptr(), kv_src_rows, hd / 2, ACL_FLOAT16,
+                                      rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_i8_tmp.ptr()) ||
+                !op_index_select_rows(st, ws, rs.cur_kv_vs->ptr(), kv_src_rows, 1, ACL_FLOAT16,
+                                      rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_vs_tmp.ptr()) ||
+                !op_cast(st, ws, rs.row_kv_i8_tmp.ptr(), ACL_INT8, rs.row_kv_v.ptr(), ACL_FLOAT16,
+                         {n_win, hd}))
+                return fail(rs, "index_select+cast(kv v win rows)");
+        } else if (rs.kv_i8) {
             if (!op_index_select_rows(st, ws, kvk.ptr(), kv_src_rows, hd / 2, ACL_FLOAT16,
                                       rs.kv_gather_idx_win_i32.ptr(), n_win, rs.row_kv_i8_tmp.ptr()) ||
                 !op_index_select_rows(st, ws, rs.cur_kv_ks->ptr(), kv_src_rows, 1, ACL_FLOAT16,
@@ -6528,7 +6598,22 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
     } else {
         const int64_t kv_src_rows = static_cast<int64_t>(nkv_l) * nslots;
         const int64_t n_grp = static_cast<int64_t>(nkv_l) * G;
-        if (rs.kv_i8) {
+        if (rows_read_scale) {
+            if (!op_index_select_rows(st, ws, kvk.ptr(), kv_src_rows, kv_cols / 2, ACL_FLOAT16,
+                                      rs.kv_gather_idx_i32.ptr(), n_grp, rs.row_kv_i8_tmp.ptr()) ||
+                !op_index_select_rows(st, ws, rs.cur_kv_ks->ptr(), kv_src_rows, Sm, ACL_FLOAT16,
+                                      rs.kv_gather_idx_i32.ptr(), n_grp, rs.row_kv_s_tmp.ptr()) ||
+                !op_cast(st, ws, rs.row_kv_i8_tmp.ptr(), ACL_INT8, rs.row_kv_k.ptr(), ACL_FLOAT16,
+                         {n_grp * Sm, hd}))
+                return fail(rs, "index_select+cast(kv k rows)");
+            if (!op_index_select_rows(st, ws, kvv.ptr(), kv_src_rows, kv_cols / 2, ACL_FLOAT16,
+                                      rs.kv_gather_idx_i32.ptr(), n_grp, rs.row_kv_i8_tmp.ptr()) ||
+                !op_index_select_rows(st, ws, rs.cur_kv_vs->ptr(), kv_src_rows, Sm, ACL_FLOAT16,
+                                      rs.kv_gather_idx_i32.ptr(), n_grp, rs.row_kv_vs_tmp.ptr()) ||
+                !op_cast(st, ws, rs.row_kv_i8_tmp.ptr(), ACL_INT8, rs.row_kv_v.ptr(), ACL_FLOAT16,
+                         {n_grp * Sm, hd}))
+                return fail(rs, "index_select+cast(kv v rows)");
+        } else if (rs.kv_i8) {
             if (!op_index_select_rows(st, ws, kvk.ptr(), kv_src_rows, kv_cols / 2, ACL_FLOAT16,
                                       rs.kv_gather_idx_i32.ptr(), n_grp, rs.row_kv_i8_tmp.ptr()) ||
                 !op_index_select_rows(st, ws, rs.cur_kv_ks->ptr(), kv_src_rows, Sm, ACL_FLOAT16,
@@ -6555,9 +6640,6 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
         }
     }
     prof_mark(rs, st, 12, pprev);  // qsa KV scatter + gather
-    const size_t sc_cap = rs.scores_f16.bytes() / 2u;
-    const size_t sc_need = static_cast<size_t>(G) * static_cast<size_t>(steps) *
-                           static_cast<size_t>(Gq) * static_cast<size_t>(Sm);
     if (nkv_l == 1 && G > 1 && sc_need <= sc_cap) {
         // Phase 8-B: batch all G groups (each steps*Gq rows) into one chain when it fits.
         const int64_t G64 = G, M64 = static_cast<int64_t>(steps) * Gq,
@@ -6566,12 +6648,22 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
         if (!op_bmm(st, ws, rs.q_rope_b.ptr(), rs.row_kv_k.ptr(), rs.scores_f16.ptr(),
                     G64, M64, H64, Sm64, true, ACL_FLOAT16))
             return fail(rs, "bmm(scores rows)");
-        if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), dims3,
-                     ACL_FLOAT16))
-            return fail(rs, "op_muls(scores rows)");
-        if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
-                     ACL_FLOAT, dims3))
-            return fail(rs, "op_cast(scores rows)");
+        if (rows_read_scale) {
+            if (!op_mul(st, ws, rs.scores_f16.ptr(), rs.row_kv_s_tmp.ptr(),
+                        rs.scores_s.ptr(), dims3, {G64, 1, Sm64}, dims3, ACL_FLOAT16) ||
+                !op_muls(st, ws, rs.scores_s.ptr(), scale, rs.scores_f16.ptr(), dims3,
+                         ACL_FLOAT16) ||
+                !op_cast(st, ws, rs.scores_f16.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
+                         ACL_FLOAT, dims3))
+                return fail(rs, "scale+cast(scores rows)");
+        } else {
+            if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), dims3,
+                         ACL_FLOAT16))
+                return fail(rs, "op_muls(scores rows)");
+            if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(),
+                         ACL_FLOAT, dims3))
+                return fail(rs, "op_cast(scores rows)");
+        }
         if (!op_add_v(st, ws, nd_dense(rs.scores_f32.ptr(), dims3),
                       nd_dense(rs.attn_mask_dev.ptr(), dims3),
                       nd_dense(rs.scores_masked_f32.ptr(), dims3), ACL_FLOAT))
@@ -6582,9 +6674,17 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
         if (!op_cast(st, ws, rs.probs_f32.ptr(), ACL_FLOAT, rs.probs_f16.ptr(),
                      ACL_FLOAT16, dims3))
             return fail(rs, "op_cast(probs rows)");
-        if (!op_bmm(st, ws, rs.probs_f16.ptr(), rs.row_kv_v.ptr(), rs.attn_b.ptr(),
-                    G64, M64, Sm64, H64, false, ACL_FLOAT16))
-            return fail(rs, "bmm(pv rows)");
+        if (rows_read_scale) {
+            if (!op_mul(st, ws, rs.probs_f16.ptr(), rs.row_kv_vs_tmp.ptr(),
+                        rs.scores_s.ptr(), dims3, {G64, 1, Sm64}, dims3, ACL_FLOAT16) ||
+                !op_bmm(st, ws, rs.scores_s.ptr(), rs.row_kv_v.ptr(), rs.attn_b.ptr(),
+                        G64, M64, Sm64, H64, false, ACL_FLOAT16))
+                return fail(rs, "scale+bmm(pv rows)");
+        } else {
+            if (!op_bmm(st, ws, rs.probs_f16.ptr(), rs.row_kv_v.ptr(), rs.attn_b.ptr(),
+                        G64, M64, Sm64, H64, false, ACL_FLOAT16))
+                return fail(rs, "bmm(pv rows)");
+        }
     } else if (nkv_l == 1) {
         const size_t row_mask_elems = static_cast<size_t>(Gq) * static_cast<size_t>(Sm);
         const bool mask_tiled = (sc_need > attn_mask_host.size());
