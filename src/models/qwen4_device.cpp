@@ -125,7 +125,7 @@ constexpr int kMaxCkpt = 7;
 constexpr int kBatchT = 2;
 // Phase 6/7: maximum batch rows (slots <= 8; Phase 7 generic row batches up
 // to 32 rows). Only scratch/staging capacities scale with this constant.
-constexpr int kMaxBatch = 512;
+constexpr int kMaxBatch = 1024;
 // Phase 7/11A: per-group rollback alt state (up to 8 groups x 2 snapshots for
 // K=2 / steps=3 multi-slot verify).
 constexpr int kAltGroups = 8;
@@ -4482,7 +4482,7 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
     }();
     const int R_tot = Tb * tk;
     const bool use_grouped =
-        kMoeGroupedPrefill && Tb >= kMoeGroupedMinRows && R_tot <= 5120 && (Wml >= 256);
+        kMoeGroupedPrefill && Tb >= kMoeGroupedMinRows && R_tot <= 8192 && (Wml >= 256);
 
     if (use_grouped) {
         // Phase 14: eager multi-row prefill grouped MoE path.
