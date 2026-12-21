@@ -121,7 +121,7 @@ constexpr int kMaxCkpt = 7;
 constexpr int kBatchT = 2;
 // Phase 6/7: maximum batch rows (slots <= 8; Phase 7 generic row batches up
 // to 32 rows). Only scratch/staging capacities scale with this constant.
-constexpr int kMaxBatch = 384;
+constexpr int kMaxBatch = 448;
 // Phase 7/11A: per-group rollback alt state (up to 8 groups x 2 snapshots for
 // K=2 / steps=3 multi-slot verify).
 constexpr int kAltGroups = 8;
