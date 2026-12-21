@@ -5967,11 +5967,7 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
             !op_muls_v(st, ws,
                        nd_strided(rs.gdn_conv_out.ptr(), {R64, vd_l}, {Cc, 1}, {R64, Cc},
                                   2 * kd_l),
-                       1.0f, nd_dense(rs.gdn_bv.ptr(), {R64, vd_l}), ACL_FLOAT16) ||
-            !op_muls_v(st, ws,
-                       nd_strided(rs.gdn_qkvz_out.ptr(), {R64, vd_l}, {Nqkv, 1}, {R64, Nqkv},
-                                  2 * kd_l + vd_l),
-                       1.0f, nd_dense(rs.gdn_bz.ptr(), {R64, vd_l}), ACL_FLOAT16))
+                       1.0f, nd_dense(rs.gdn_bv.ptr(), {R64, vd_l}), ACL_FLOAT16))
             return fail(rs, "gdn compact qkvz rows");
     }
     // Phase 7b: batched RMSNorm over all rows/heads (bit-exact per t38).
@@ -5996,14 +5992,10 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
             !op_mul_v(st, ws, nd_dense(rs.gate_c_f32.ptr(), {R64, nv_l}),
                       nd_dense(gw.ssm_a.ptr(), {1, nv_l}),
                       nd_dense(rs.gate_d_f32.ptr(), {R64, nv_l}), ACL_FLOAT) ||
-            !op_cast_v(st, ws,
-                       nd_strided(rs.gdn_ba_out.ptr(), {R64, nv_l}, {2 * nv_l, 1},
-                                  {R64, 2 * nv_l}, 0),
-                       ACL_FLOAT16, nd_dense(rs.gate_a_f32.ptr(), {R64, nv_l}), ACL_FLOAT) ||
-            !op_sigmoid_v(st, ws, nd_dense(rs.gate_a_f32.ptr(), {R64, nv_l}),
-                          nd_dense(rs.gate_b_f32.ptr(), {R64, nv_l}), ACL_FLOAT) ||
-            !op_cast_v(st, ws, nd_dense(rs.gate_b_f32.ptr(), {R64, nv_l}), ACL_FLOAT,
-                       nd_dense(rs.gate_beta_f16.ptr(), {R64, nv_l}), ACL_FLOAT16))
+            !op_sigmoid_v(st, ws,
+                          nd_strided(rs.gdn_ba_out.ptr(), {R64, nv_l}, {2 * nv_l, 1},
+                                     {R64, 2 * nv_l}, 0),
+                          nd_dense(rs.gate_beta_f16.ptr(), {R64, nv_l}), ACL_FLOAT16))
             return fail(rs, "gdn gate rows");
     }
     prof_mark(rs, st, 16, pprev);  // gdn prep (compact/norm/gate)
@@ -6476,8 +6468,10 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
     if (!rmsnorm_run(rs, st, ws, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(), rs.gdn_rn.ptr(),
                      static_cast<int64_t>(R) * nv_l, dh, rms_eps))
         return false;
-    if (!op_sigmoid(st, ws, rs.gdn_bz.ptr(), rs.gdn_zsig.ptr(),
-                    {static_cast<int64_t>(R) * vd_l}, ACL_FLOAT16))
+    if (!op_sigmoid_v(st, ws,
+                      nd_strided(rs.gdn_qkvz_out.ptr(), {static_cast<int64_t>(R), vd_l},
+                                 {Nqkv, 1}, {static_cast<int64_t>(R), Nqkv}, 2 * kd_l + vd_l),
+                      nd_dense(rs.gdn_zsig.ptr(), {static_cast<int64_t>(R), vd_l}), ACL_FLOAT16))
         return fail(rs, "op_sigmoid(gdn z rows)");
     if (!op_mul(st, ws, rs.gdn_rn.ptr(), rs.gdn_zsig.ptr(), rs.gdn_gs.ptr(), {R, vd_l},
                 {R, vd_l}, {R, vd_l}, ACL_FLOAT16))
