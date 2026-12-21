@@ -464,6 +464,8 @@ struct RankState {
     // Chunked WY GDN Cube prefill scratch (lazily allocated when PROTO_GDN_WY_PREFILL=1)
     DevMem gdn_wy_qk, gdn_wy_kk, gdn_wy_wk, gdn_wy_uk, gdn_wy_gk;
     DevMem gdn_wy_h, gdn_wy_vnew, gdn_wy_o, gdn_wy_s0, gdn_wy_sf, gdn_wy_st16;
+    DevMem gdn_wy_tq, gdn_wy_tk, gdn_wy_tv, gdn_wy_tg, gdn_wy_tb;
+    bool gdn_wy_tail_ready = false;
     int gdn_wy_cap_t = 0;
     int wy_slots[8] = {0,0,0,0,0,0,0,0};
     DevMem gate_a_f32, gate_b_f32, gate_c_f32, gate_d_f32, gate_beta_f16;
@@ -6013,15 +6015,6 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                                              rs.gdn_wy_gk.ptr(), rs.gdn_wy_o.ptr(),
                                              1, T_wy, nk_l, nv_l, dh, inv_sqrt_dh, kWyChunk))
                     return fail(rs, "chunk_gdn_fwd_o_v310");
-                // Transpose final_state back [nv_l, dh, dh] FP32 -> FP16 transposed slot
-                if (!op_cast_v(st, ws, nd_dense(rs.gdn_wy_sf.ptr(), {nv_l, dh, dh}),
-                               ACL_FLOAT, nd_dense(rs.gdn_wy_st16.ptr(), {nv_l, dh, dh}),
-                               ACL_FLOAT16) ||
-                    !op_muls_v(st, ws,
-                               nd_strided(rs.gdn_wy_st16.ptr(), {nv_l, dh, dh},
-                                          {dh * dh, 1, dh}, {nv_l, dh, dh}, 0),
-                               1.0f, nd_dense(s_ptr, {nv_l, dh, dh}), ACL_FLOAT16))
-                    return fail(rs, "gdn wy final state writeback");
                 // Transpose o [1, nv_l, T_wy, dh] -> [T_wy, nv_l, dh] into gdn_o_out
                 if (!op_muls_v(st, ws,
                                nd_strided(rs.gdn_wy_o.ptr(), {T_wy, nv_l, dh},
@@ -6029,8 +6022,71 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                                1.0f, nd_dense(off16(rs.gdn_o_out.ptr(), ro*vd_l), {T_wy, nv_l, dh}),
                                ACL_FLOAT16))
                     return fail(rs, "gdn wy out transpose");
-                if (steps > T_wy) {
-                    const int rem = static_cast<int>(steps - T_wy);
+                const int rem = static_cast<int>(steps - T_wy);
+                bool tail_wy_ok = false;
+                if (rem >= 16) {
+                    if (!rs.gdn_wy_tail_ready) {
+                        rs.gdn_wy_tail_ready =
+                            rs.gdn_wy_tq.alloc(static_cast<size_t>(kWyChunk) * kd_l * 2u) &&
+                            rs.gdn_wy_tk.alloc(static_cast<size_t>(kWyChunk) * kd_l * 2u) &&
+                            rs.gdn_wy_tv.alloc(static_cast<size_t>(kWyChunk) * vd_l * 2u) &&
+                            rs.gdn_wy_tg.alloc(static_cast<size_t>(kWyChunk) * nv_l * 4u) &&
+                            rs.gdn_wy_tb.alloc(static_cast<size_t>(kWyChunk) * nv_l * 2u) &&
+                            rs.gdn_wy_tq.zero_async(st) && rs.gdn_wy_tk.zero_async(st) &&
+                            rs.gdn_wy_tv.zero_async(st) && rs.gdn_wy_tg.zero_async(st) &&
+                            rs.gdn_wy_tb.zero_async(st);
+                    }
+                    if (rs.gdn_wy_tail_ready) {
+                        const size_t rq = static_cast<size_t>(rem) * kd_l * 2u;
+                        const size_t rv = static_cast<size_t>(rem) * vd_l * 2u;
+                        const size_t rg = static_cast<size_t>(rem) * nv_l * 4u;
+                        const size_t rb = static_cast<size_t>(rem) * nv_l * 2u;
+                        // Zero gate_d (exp(0)=1) and beta (0 delta update) for padded rows [rem..63].
+                        if (!rs.gdn_wy_tg.zero_async(st) || !rs.gdn_wy_tb.zero_async(st) ||
+                            !rs.gdn_wy_tq.copy_d2d_async(off16(rs.gdn_l2q.ptr(), (ro + T_wy) * kd_l), rq, st) ||
+                            !rs.gdn_wy_tk.copy_d2d_async(off16(rs.gdn_l2k.ptr(), (ro + T_wy) * kd_l), rq, st) ||
+                            !rs.gdn_wy_tv.copy_d2d_async(off16(rs.gdn_bv.ptr(), (ro + T_wy) * vd_l), rv, st) ||
+                            !rs.gdn_wy_tg.copy_d2d_async(off32(rs.gate_d_f32.ptr(), (ro + T_wy) * nv_l), rg, st) ||
+                            !rs.gdn_wy_tb.copy_d2d_async(off16(rs.gate_beta_f16.ptr(), (ro + T_wy) * nv_l), rb, st))
+                            return fail(rs, "gdn wy tail stage");
+                        if (!op_chunk_gdn_wy_v310(st, ws, rs.gdn_wy_tq.ptr(), rs.gdn_wy_tk.ptr(),
+                                                  rs.gdn_wy_tv.ptr(), rs.gdn_wy_tg.ptr(),
+                                                  rs.gdn_wy_tb.ptr(), rs.gdn_wy_qk.ptr(),
+                                                  rs.gdn_wy_kk.ptr(), rs.gdn_wy_wk.ptr(),
+                                                  rs.gdn_wy_uk.ptr(), rs.gdn_wy_gk.ptr(),
+                                                  1, kWyChunk, nk_l, nv_l, dh, kWyChunk))
+                            return fail(rs, "chunk_gdn_wy_v310 tail");
+                        if (!op_chunk_gdn_fwd_h_v310(st, ws, rs.gdn_wy_kk.ptr(), rs.gdn_wy_wk.ptr(),
+                                                     rs.gdn_wy_uk.ptr(), rs.gdn_wy_gk.ptr(),
+                                                     rs.gdn_wy_sf.ptr(), rs.gdn_wy_h.ptr(),
+                                                     rs.gdn_wy_vnew.ptr(), rs.gdn_wy_s0.ptr(),
+                                                     1, kWyChunk, nk_l, nv_l, dh, kWyChunk))
+                            return fail(rs, "chunk_gdn_fwd_h_v310 tail");
+                        if (!op_chunk_gdn_fwd_o_v310(st, ws, rs.gdn_wy_qk.ptr(), rs.gdn_wy_kk.ptr(),
+                                                     rs.gdn_wy_vnew.ptr(), rs.gdn_wy_h.ptr(),
+                                                     rs.gdn_wy_gk.ptr(), rs.gdn_wy_o.ptr(),
+                                                     1, kWyChunk, nk_l, nv_l, dh, inv_sqrt_dh, kWyChunk))
+                            return fail(rs, "chunk_gdn_fwd_o_v310 tail");
+                        if (!op_muls_v(st, ws,
+                                       nd_strided(rs.gdn_wy_o.ptr(), {rem, nv_l, dh},
+                                                  {dh, kWyChunk * dh, 1}, {nv_l, kWyChunk, dh}, 0),
+                                       1.0f, nd_dense(off16(rs.gdn_o_out.ptr(), (ro + T_wy) * vd_l), {rem, nv_l, dh}),
+                                       ACL_FLOAT16))
+                            return fail(rs, "gdn wy tail out transpose");
+                        tail_wy_ok = true;
+                    }
+                }
+                // Write back final state from the last WY pass (sf for full, s0 for tail).
+                void* final_sf = tail_wy_ok ? rs.gdn_wy_s0.ptr() : rs.gdn_wy_sf.ptr();
+                if (!op_cast_v(st, ws, nd_dense(final_sf, {nv_l, dh, dh}),
+                               ACL_FLOAT, nd_dense(rs.gdn_wy_st16.ptr(), {nv_l, dh, dh}),
+                               ACL_FLOAT16) ||
+                    !op_muls_v(st, ws,
+                               nd_strided(rs.gdn_wy_st16.ptr(), {nv_l, dh, dh},
+                                          {dh * dh, 1, dh}, {nv_l, dh, dh}, 0),
+                               1.0f, nd_dense(s_ptr, {nv_l, dh, dh}), ACL_FLOAT16))
+                    return fail(rs, "gdn wy final state writeback");
+                if (rem > 0 && !tail_wy_ok) {
                     int32_t* sidx = reinterpret_cast<int32_t*>(off32(rs.gdn_sidx_slot_i32.ptr(), ro));
                     if (!op_recurrent_gdn_v310(
                             st, ws, off16(rs.gdn_l2q.ptr(), (ro+T_wy) * kd_l),
