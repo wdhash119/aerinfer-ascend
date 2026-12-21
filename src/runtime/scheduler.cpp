@@ -289,12 +289,12 @@ struct Scheduler::Impl {
         const bool pc_explicit = (env_pc && *env_pc);
         prefill_chunk = parse_int_env("PROTO_PREFILL_CHUNK", 32);
         if (prefill_chunk < 1) prefill_chunk = 1;
-        if (prefill_chunk > 448) prefill_chunk = 448;
+        if (prefill_chunk > 512) prefill_chunk = 512;
         prefill_chunk_adaptive_ =
             !pc_explicit && (parse_int_env("PROTO_PREFILL_CHUNK_ADAPTIVE", 1) != 0);
         prefill_chunk_max_ = parse_int_env("PROTO_PREFILL_CHUNK_MAX", 128);
         if (prefill_chunk_max_ < 32) prefill_chunk_max_ = 32;
-        if (prefill_chunk_max_ > 448) prefill_chunk_max_ = 448;
+        if (prefill_chunk_max_ > 512) prefill_chunk_max_ = 512;
         batch_prefill_ = (parse_int_env("PROTO_BATCH_PREFILL", 1) != 0);
         pair_max_g_ = parse_int_env("PROTO_PAIR_MAX_G", 8);
         if (pair_max_g_ > 8) pair_max_g_ = 8;
@@ -899,7 +899,7 @@ struct Scheduler::Impl {
             const int rem = r->prompt_len - r->prefill_done;
             if (rem < min_rem) min_rem = rem;
         }
-        const int max_steps_for_g = 448 / G;
+        const int max_steps_for_g = 512 / G;
         const int target_chunk = prefill_chunk_adaptive_
                                      ? std::min(prefill_chunk_max_, max_steps_for_g)
                                      : std::min(prefill_chunk, max_steps_for_g);
@@ -1000,7 +1000,7 @@ struct Scheduler::Impl {
         const int remaining = r.prompt_len - r.prefill_done;
         const int target_chunk = prefill_chunk_adaptive_ ? prefill_chunk_max_ : prefill_chunk;
         int n = std::min(target_chunk, remaining);
-        if (n > 448) n = 448;  // device forward_rows rows G*S <= 448
+        if (n > 512) n = 512;  // device forward_rows rows G*S <= 512
         if (n <= 0) return;
         prefill_toks_.clear();
         prefill_pos_.clear();
