@@ -1562,6 +1562,9 @@ struct Tp2Context::RankWorker {
     int rank = 0;
     int dev_id = 0;
     aclrtStream stream = nullptr;
+    aclrtStream comm_stream = nullptr;
+    aclrtEvent ev_comm_ready = nullptr;
+    aclrtEvent ev_comm_done = nullptr;
     DevWorkspace ws;
 #ifdef PROTO_HAS_HCCL
     HcclComm comm = nullptr;
@@ -1611,6 +1614,8 @@ bool Tp2Context::init(int desired_tp, size_t initial_workspace_bytes) {
         w->th = std::thread([w, initial_workspace_bytes, &init_done]() {
             bool ok = (aclrtSetDevice(static_cast<uint32_t>(w->dev_id)) == ACL_SUCCESS);
             if (ok) ok = (aclrtCreateStream(&w->stream) == ACL_SUCCESS && w->stream != nullptr);
+            if (ok) ok = (aclrtCreateStream(&w->comm_stream) == ACL_SUCCESS && w->comm_stream != nullptr);
+            if (ok) ok = (aclrtCreateEvent(&w->ev_comm_ready) == ACL_SUCCESS && aclrtCreateEvent(&w->ev_comm_done) == ACL_SUCCESS);
             if (ok && initial_workspace_bytes > 0) ok = w->ws.reserve(initial_workspace_bytes);
             {
                 std::lock_guard<std::mutex> g(w->mu);
@@ -1634,11 +1639,10 @@ bool Tp2Context::init(int desired_tp, size_t initial_workspace_bytes) {
             }
             // Cleanup on the owning device thread.
             w->ws.free();
-            if (w->stream) {
-                aclrtSynchronizeStream(w->stream);
-                aclrtDestroyStream(w->stream);
-                w->stream = nullptr;
-            }
+            if (w->comm_stream) { aclrtSynchronizeStream(w->comm_stream); aclrtDestroyStream(w->comm_stream); w->comm_stream = nullptr; }
+            if (w->ev_comm_ready) { aclrtDestroyEvent(w->ev_comm_ready); w->ev_comm_ready = nullptr; }
+            if (w->ev_comm_done) { aclrtDestroyEvent(w->ev_comm_done); w->ev_comm_done = nullptr; }
+            if (w->stream) { aclrtSynchronizeStream(w->stream); aclrtDestroyStream(w->stream); w->stream = nullptr; }
         });
         w->cv.wait(lk, [&] { return init_done; });
         if (!w->init_ok) {
@@ -1787,6 +1791,26 @@ bool Tp2Context::allreduce_sum_fp16(int rank, void* send_buf, void* recv_buf,
     (void)send_buf; (void)recv_buf; (void)count; (void)s;
     return false;
 #endif
+}
+
+
+bool Tp2Context::allreduce_sum_fp16_async(int rank, void* send_buf, void* recv_buf,
+                                          uint64_t count, aclrtStream compute_st) {
+    RankWorker* w = workers_[static_cast<size_t>(rank)].get();
+    if (!w->comm_stream || !w->ev_comm_ready || !w->ev_comm_done)
+        return allreduce_sum_fp16(rank, send_buf, recv_buf, count, compute_st);
+    aclrtStream cs = compute_st ? compute_st : w->stream;
+    if (aclrtRecordEvent(w->ev_comm_ready, cs) != ACL_SUCCESS) return false;
+    if (aclrtStreamWaitEvent(w->comm_stream, w->ev_comm_ready) != ACL_SUCCESS) return false;
+    if (!allreduce_sum_fp16(rank, send_buf, recv_buf, count, w->comm_stream)) return false;
+    return aclrtRecordEvent(w->ev_comm_done, w->comm_stream) == ACL_SUCCESS;
+}
+
+bool Tp2Context::wait_comm(int rank, aclrtStream compute_st) {
+    RankWorker* w = workers_[static_cast<size_t>(rank)].get();
+    if (!w->ev_comm_done) return true;
+    aclrtStream cs = compute_st ? compute_st : w->stream;
+    return aclrtStreamWaitEvent(cs, w->ev_comm_done) == ACL_SUCCESS;
 }
 
 #endif  // PROTO_HAS_ASCEND

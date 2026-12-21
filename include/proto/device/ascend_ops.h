@@ -569,6 +569,9 @@ public:
     // Must be called from rank's worker thread (e.g., inside run_all).
     bool allreduce_sum_fp16(int rank, void* send_buf, void* recv_buf,
                             uint64_t count, aclrtStream st = nullptr);
+    bool allreduce_sum_fp16_async(int rank, void* send_buf, void* recv_buf,
+                                  uint64_t count, aclrtStream compute_st);
+    bool wait_comm(int rank, aclrtStream compute_st);
 
 private:
     struct RankWorker;
