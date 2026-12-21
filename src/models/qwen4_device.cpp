@@ -404,7 +404,7 @@ struct RankState {
     DevMem gdn_sidx2_i32; // int32 {0, 0}
     DevMem rope_mat;     // fp16 [kMaxBatch, hd_q, hd_q]
     DevMem embed_stage;  // fixed staging fp16 [kMaxBatch, W] (H2D refreshed per step)
-    DevMem attn_mask_dev; // fixed staging fp32 [kMaxBatch, G_q, max_seq]
+    DevMem attn_mask_dev; // fixed staging fp32 [min(kMaxBatch,64), G_q, max_seq]
     DevMem kv_idx_i32;    // fixed staging int32 [kMaxBatch, nkv_l, 3] {head, slot, pos}
     DevMem gconv_idx_slot_i32;  // staged int32 [kMaxBatch] slot per row (conv cache idx)
     DevMem gdn_sidx_slot_i32;   // staged int32 [kMaxBatch] slot per row (GDN state idx)
@@ -668,7 +668,8 @@ struct DeviceQwen4Executor::Impl {
     std::vector<uint16_t> rope_sin_tbl;  // Phase 9B: [max_seq * (rope_dim/2)] fp16 sin
     std::vector<uint16_t> rope_nsin_tbl; // Phase 9B: [max_seq * (rope_dim/2)] fp16 -sin
     std::vector<uint16_t> ple_emb_host;  // [H]
-    std::vector<float> attn_mask_host;   // [G_q, max_seq] fp32
+    std::vector<float> attn_mask_host;   // [min(kMaxBatch,64), G_q, max_seq] fp32
+    std::vector<int> rows_pos_host;      // current forward_rows positions (for tiled >16K mask)
     std::vector<int32_t> kv_idx_host;    // [nkv_local, 2] {head, pos}
     // Phase 5A MTP
     bool mtp_enabled = false;
@@ -885,7 +886,8 @@ struct DeviceQwen4Executor::Impl {
             }
             nkv_local = nkv / world;
             if (nkv_local <= 0) throw std::runtime_error("invalid local nkv heads");
-            attn_mask_host.assign(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(G_q) *
+            const size_t mask_tile_rows = std::min<size_t>(static_cast<size_t>(kMaxBatch), 64u);
+            attn_mask_host.assign(mask_tile_rows * static_cast<size_t>(G_q) *
                                       static_cast<size_t>(max_seq),
                                   0.0f);
             kv_idx_host.assign(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(nkv_local) *
@@ -2166,7 +2168,7 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
     if (!rs.logits_topk_idx.alloc(BT * 2u * 8u))
         throw std::runtime_error("alloc failed");
     A16(rs.embed_stage, static_cast<size_t>(W) * BT);
-    A32(rs.attn_mask_dev, sc_elems * BT);
+    A32(rs.attn_mask_dev, sc_tile_elems);
     if (!rs.kv_idx_i32.alloc(static_cast<size_t>(nkv_l) * 3u * 4u * BT))
         throw std::runtime_error("alloc failed");
     A32(rs.scores_masked_f32, sc_tile_elems);
@@ -6492,8 +6494,11 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                     G64, M64, Sm64, H64, false, ACL_FLOAT16))
             return fail(rs, "bmm(pv rows)");
     } else if (nkv_l == 1) {
+        const size_t row_mask_elems = static_cast<size_t>(Gq) * static_cast<size_t>(Sm);
+        const bool mask_tiled = (sc_need > attn_mask_host.size());
         const int tile_steps = std::max(
-            1, static_cast<int>(sc_cap / (static_cast<size_t>(Gq) * static_cast<size_t>(Sm))));
+            1, static_cast<int>(sc_cap / row_mask_elems));
+        const float neg_mask = -1.0e9f;
         for (int g = 0; g < G; ++g) {
             const void* krow = off16(rs.row_kv_k.ptr(), static_cast<int64_t>(g) * kv_cols);
             const void* vrow = off16(rs.row_kv_v.ptr(), static_cast<int64_t>(g) * kv_cols);
@@ -6502,10 +6507,39 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                 const int64_t Mrows = static_cast<int64_t>(s_cur) * Gq;
                 const int64_t qoff = (static_cast<int64_t>(g) * steps + s0) * qdim_l;
                 void* qgrp = off16(rs.q_rope_b.ptr(), qoff);
-                uint8_t* mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
-                                  (static_cast<size_t>(g) * static_cast<size_t>(steps) +
-                                   static_cast<size_t>(s0)) *
-                                      static_cast<size_t>(Gq) * static_cast<size_t>(Sm) * 4u;
+                uint8_t* mask_g = nullptr;
+                if (mask_tiled) {
+                    const int row_base = g * steps + s0;
+                    const size_t tile_elems = static_cast<size_t>(s_cur) * row_mask_elems;
+                    // Per-rank/thread buffer avoids races between TP=2 workers and
+                    // allocates zero RAM unless Sm > 16384 at chunk=512.
+                    thread_local std::vector<float> tl_mask;
+                    if (tl_mask.size() < tile_elems) tl_mask.resize(tile_elems);
+                    #pragma omp parallel for schedule(static) if(s_cur >= 8 && Sm >= 256)
+                    for (int rr = 0; rr < s_cur; ++rr) {
+                        const int pos = rows_pos_host[static_cast<size_t>(row_base + rr)];
+                        const int upto = (pos < Sm) ? pos : Sm - 1;
+                        float* md = tl_mask.data() +
+                                    static_cast<size_t>(rr) * row_mask_elems;
+                        const size_t n_valid = static_cast<size_t>(upto + 1);
+                        const size_t n_masked = static_cast<size_t>(Sm - (upto + 1));
+                        std::memset(md, 0, n_valid * sizeof(float));
+                        if (n_masked > 0) std::fill_n(md + n_valid, n_masked, neg_mask);
+                        const size_t row_bytes = static_cast<size_t>(Sm) * sizeof(float);
+                        for (int gq = 1; gq < Gq; ++gq) {
+                            std::memcpy(md + static_cast<size_t>(gq) * static_cast<size_t>(Sm),
+                                        md, row_bytes);
+                        }
+                    }
+                    if (!rs.attn_mask_dev.copy_h2d_async(
+                            tl_mask.data(), tile_elems * 4u, st))
+                        return fail(rs, "attn_mask tiled h2d");
+                    mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr());
+                } else {
+                    mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
+                             (static_cast<size_t>(g) * static_cast<size_t>(steps) +
+                              static_cast<size_t>(s0)) * row_mask_elems * 4u;
+                }
                 if (!op_bmm(st, ws, qgrp, const_cast<void*>(krow), rs.scores_f16.ptr(), 1, Mrows,
                             hd, Sm, true, ACL_FLOAT16))
                     return fail(rs, "bmm(scores rows)");
@@ -6750,22 +6784,31 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
     }
     // Parallel causal attention mask fill: build gq=0 once via memset/fill_n,
     // then memcpy to gq=1..G_q-1 (all query heads share the same causal mask).
+    // When R_mask*G_q*Sm_eff exceeds the tiled mask capacity (Sm_eff > 16384 at
+    // chunk=512), skip the upfront full-chunk fill/upload and fill per tile in
+    // qsa_forward_core_rows using rows_pos_host.
     const int R_mask = G * steps;
-    #pragma omp parallel for schedule(static) if(R_mask >= 8 && Sm_eff >= 256)
-    for (int rr = 0; rr < R_mask; ++rr) {
-        const int pos = positions[static_cast<size_t>(rr)];
-        const int upto = (pos < Sm_eff) ? pos : Sm_eff - 1;
-        float* mask_dst = attn_mask_host.data() +
-                          static_cast<size_t>(rr) * static_cast<size_t>(G_q) *
-                              static_cast<size_t>(Sm_eff);
-        const size_t n_valid = static_cast<size_t>(upto + 1);
-        const size_t n_masked = static_cast<size_t>(Sm_eff - (upto + 1));
-        std::memset(mask_dst, 0, n_valid * sizeof(float));
-        if (n_masked > 0) std::fill_n(mask_dst + n_valid, n_masked, neg);
-        const size_t row_bytes = static_cast<size_t>(Sm_eff) * sizeof(float);
-        for (int gq = 1; gq < G_q; ++gq) {
-            std::memcpy(mask_dst + static_cast<size_t>(gq) * static_cast<size_t>(Sm_eff),
-                        mask_dst, row_bytes);
+    rows_pos_host.assign(positions.data(), positions.data() + R_mask);
+    const size_t mask_need_elems = static_cast<size_t>(R_mask) * static_cast<size_t>(G_q) *
+                                   static_cast<size_t>(Sm_eff);
+    const bool mask_fits_upfront = (mask_need_elems <= attn_mask_host.size());
+    if (mask_fits_upfront) {
+        #pragma omp parallel for schedule(static) if(R_mask >= 8 && Sm_eff >= 256)
+        for (int rr = 0; rr < R_mask; ++rr) {
+            const int pos = positions[static_cast<size_t>(rr)];
+            const int upto = (pos < Sm_eff) ? pos : Sm_eff - 1;
+            float* mask_dst = attn_mask_host.data() +
+                              static_cast<size_t>(rr) * static_cast<size_t>(G_q) *
+                                  static_cast<size_t>(Sm_eff);
+            const size_t n_valid = static_cast<size_t>(upto + 1);
+            const size_t n_masked = static_cast<size_t>(Sm_eff - (upto + 1));
+            std::memset(mask_dst, 0, n_valid * sizeof(float));
+            if (n_masked > 0) std::fill_n(mask_dst + n_valid, n_masked, neg);
+            const size_t row_bytes = static_cast<size_t>(Sm_eff) * sizeof(float);
+            for (int gq = 1; gq < G_q; ++gq) {
+                std::memcpy(mask_dst + static_cast<size_t>(gq) * static_cast<size_t>(Sm_eff),
+                            mask_dst, row_bytes);
+            }
         }
     }
     // Phase 15B: chunk-major slot index rows for multi-token GDN prefill.
@@ -6988,11 +7031,13 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
                 static_cast<size_t>(R) * static_cast<size_t>(hd_q) *
                     static_cast<size_t>(hd_q) * 2u,
                 st) ||
-            !rs.attn_mask_dev.copy_h2d_async(
-                attn_mask_host.data(),
-                static_cast<size_t>(R) * static_cast<size_t>(G_q) *
-                    static_cast<size_t>(Sm_eff) * 4u,
-                st) ||
+            ((static_cast<size_t>(R) * static_cast<size_t>(G_q) *
+                  static_cast<size_t>(Sm_eff) <= attn_mask_host.size()) &&
+             !rs.attn_mask_dev.copy_h2d_async(
+                 attn_mask_host.data(),
+                 static_cast<size_t>(R) * static_cast<size_t>(G_q) *
+                     static_cast<size_t>(Sm_eff) * 4u,
+                 st)) ||
             !rs.kv_idx_i32.copy_h2d_async(
                 kv_idx_host.data(),
                 static_cast<size_t>(R) * static_cast<size_t>(nkv_local) * 3u * 4u, st) ||
