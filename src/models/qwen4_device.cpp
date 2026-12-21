@@ -2558,7 +2558,7 @@ bool DeviceQwen4Executor::Impl::hc_read_T(RankState& rs, aclrtStream st, DevWork
                 {Tb, W}, ACL_FLOAT16))
         return fail(rs, "op_mul(hc mix T)");
     // Phase 7b: pairwise stream reduction via strided views of hc_prod
-    // [Tb,4,H] (strictly (s0+s1)+(s2+s3) order, bit-exact vs per-token adds).
+    // [Tb,4,H] (faster than generic ACLNN ReduceSum along inner dim=1 on 310P3).
     auto pv = [&](int s) {
         return nd_strided(rs.hc_prod.ptr(), {Tb64, H}, {W, 1}, {Tb64, W}, s * H);
     };
@@ -6703,53 +6703,87 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                 void* qgrp = off16(rs.q_norm_b.ptr(), qoff);
                 uint8_t* mask_g = nullptr;
                 if (mask_tiled) {
-                    const int row_base = g * steps + s0;
-                    // Store only 1 causal mask row per step ([s_cur, 1, Sm]); broadcast
-                    // across all Gq heads in op_add_v (8x less fill & H2D bandwidth).
-                    const size_t tile_elems = static_cast<size_t>(s_cur) * static_cast<size_t>(Sm);
-                    const size_t tile_bytes = tile_elems * 4u;
-                    // 2-slot device cache: keeps slot 0 pinned to (g=0,s0=0) and slot 1
-                    // for the tail tile so all 11 QSA layers reuse both tiles (2 vs 22 H2D).
-                    int hit = -1;
-                    for (int cs = 0; cs < 2; ++cs) {
-                        if (rs.mask_tile_g[cs] == g && rs.mask_tile_s0[cs] == s0 &&
-                            rs.mask_tile_scur[cs] == s_cur && rs.mask_tile_sm[cs] == Sm) {
-                            hit = cs;
-                            break;
+                    // When the full [steps, 1, Sm] mask fits in rs.attn_mask_dev (up to 128K
+                    // at chunk=512), build & upload it ONCE per group/chunk and slice per tile
+                    // to avoid cache thrashing when steps > 2 * tile_steps (e.g. >32K).
+                    const size_t full_1h_elems = static_cast<size_t>(steps) * static_cast<size_t>(Sm);
+                    const size_t full_1h_bytes = full_1h_elems * 4u;
+                    if (full_1h_bytes <= rs.attn_mask_dev.bytes()) {
+                        if (!(rs.mask_tile_g[0] == g && rs.mask_tile_s0[0] == 0 &&
+                              rs.mask_tile_scur[0] == steps && rs.mask_tile_sm[0] == Sm)) {
+                            if (rs.attn_mask_tile_host.size() < full_1h_elems) {
+                                rs.attn_mask_tile_host.resize(full_1h_elems);
+                            }
+                            aclrtSynchronizeStream(st);
+                            const int row_base_g = g * steps;
+                            for (int rr = 0; rr < steps; ++rr) {
+                                const int pos = rows_pos_host[static_cast<size_t>(row_base_g + rr)];
+                                const int upto = (pos < Sm) ? pos : Sm - 1;
+                                float* md = rs.attn_mask_tile_host.data() +
+                                            static_cast<size_t>(rr) * static_cast<size_t>(Sm);
+                                const size_t n_valid = static_cast<size_t>(upto + 1);
+                                const size_t n_masked = static_cast<size_t>(Sm - (upto + 1));
+                                std::memset(md, 0, n_valid * sizeof(float));
+                                if (n_masked > 0) std::fill_n(md + n_valid, n_masked, neg_mask);
+                            }
+                            if (aclrtMemcpy(rs.attn_mask_dev.ptr(), rs.attn_mask_dev.bytes(),
+                                            rs.attn_mask_tile_host.data(), full_1h_bytes,
+                                            ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS)
+                                return fail(rs, "attn_mask full1h h2d");
+                            rs.mask_tile_g[0] = g;
+                            rs.mask_tile_s0[0] = 0;
+                            rs.mask_tile_scur[0] = steps;
+                            rs.mask_tile_sm[0] = Sm;
                         }
+                        mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
+                                 static_cast<size_t>(s0) * static_cast<size_t>(Sm) * 4u;
+                    } else {
+                        const int row_base = g * steps + s0;
+                        // Store only 1 causal mask row per step ([s_cur, 1, Sm]); broadcast
+                        // across all Gq heads in op_add_v (8x less fill & H2D bandwidth).
+                        const size_t tile_elems = static_cast<size_t>(s_cur) * static_cast<size_t>(Sm);
+                        const size_t tile_bytes = tile_elems * 4u;
+                        int hit = -1;
+                        for (int cs = 0; cs < 2; ++cs) {
+                            if (rs.mask_tile_g[cs] == g && rs.mask_tile_s0[cs] == s0 &&
+                                rs.mask_tile_scur[cs] == s_cur && rs.mask_tile_sm[cs] == Sm) {
+                                hit = cs;
+                                break;
+                            }
+                        }
+                        if (hit < 0) {
+                            hit = (g == 0 && s0 == 0) ? 0 : 1;
+                            DevMem& dst_dev = (hit == 0) ? rs.attn_mask_dev : rs.attn_mask_tail_dev;
+                            if (hit == 1 && dst_dev.bytes() < tile_bytes) {
+                                if (!dst_dev.alloc(tile_bytes))
+                                    return fail(rs, "attn_mask_tail_dev alloc");
+                            }
+                            if (rs.attn_mask_tile_host.size() < tile_elems) {
+                                rs.attn_mask_tile_host.resize(tile_elems);
+                            }
+                            aclrtSynchronizeStream(st);
+                            for (int rr = 0; rr < s_cur; ++rr) {
+                                const int pos = rows_pos_host[static_cast<size_t>(row_base + rr)];
+                                const int upto = (pos < Sm) ? pos : Sm - 1;
+                                float* md = rs.attn_mask_tile_host.data() +
+                                            static_cast<size_t>(rr) * static_cast<size_t>(Sm);
+                                const size_t n_valid = static_cast<size_t>(upto + 1);
+                                const size_t n_masked = static_cast<size_t>(Sm - (upto + 1));
+                                std::memset(md, 0, n_valid * sizeof(float));
+                                if (n_masked > 0) std::fill_n(md + n_valid, n_masked, neg_mask);
+                            }
+                            if (aclrtMemcpy(dst_dev.ptr(), dst_dev.bytes(),
+                                            rs.attn_mask_tile_host.data(), tile_bytes,
+                                            ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS)
+                                return fail(rs, "attn_mask tiled h2d");
+                            rs.mask_tile_g[hit] = g;
+                            rs.mask_tile_s0[hit] = s0;
+                            rs.mask_tile_scur[hit] = s_cur;
+                            rs.mask_tile_sm[hit] = Sm;
+                        }
+                        mask_g = static_cast<uint8_t*>(
+                            (hit == 0) ? rs.attn_mask_dev.ptr() : rs.attn_mask_tail_dev.ptr());
                     }
-                    if (hit < 0) {
-                        hit = (g == 0 && s0 == 0) ? 0 : 1;
-                        DevMem& dst_dev = (hit == 0) ? rs.attn_mask_dev : rs.attn_mask_tail_dev;
-                        if (hit == 1 && dst_dev.bytes() < tile_bytes) {
-                            if (!dst_dev.alloc(tile_bytes))
-                                return fail(rs, "attn_mask_tail_dev alloc");
-                        }
-                        if (rs.attn_mask_tile_host.size() < tile_elems) {
-                            rs.attn_mask_tile_host.resize(tile_elems);
-                        }
-                        aclrtSynchronizeStream(st);
-                        for (int rr = 0; rr < s_cur; ++rr) {
-                            const int pos = rows_pos_host[static_cast<size_t>(row_base + rr)];
-                            const int upto = (pos < Sm) ? pos : Sm - 1;
-                            float* md = rs.attn_mask_tile_host.data() +
-                                        static_cast<size_t>(rr) * static_cast<size_t>(Sm);
-                            const size_t n_valid = static_cast<size_t>(upto + 1);
-                            const size_t n_masked = static_cast<size_t>(Sm - (upto + 1));
-                            std::memset(md, 0, n_valid * sizeof(float));
-                            if (n_masked > 0) std::fill_n(md + n_valid, n_masked, neg_mask);
-                        }
-                        if (aclrtMemcpy(dst_dev.ptr(), dst_dev.bytes(),
-                                        rs.attn_mask_tile_host.data(), tile_bytes,
-                                        ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS)
-                            return fail(rs, "attn_mask tiled h2d");
-                        rs.mask_tile_g[hit] = g;
-                        rs.mask_tile_s0[hit] = s0;
-                        rs.mask_tile_scur[hit] = s_cur;
-                        rs.mask_tile_sm[hit] = Sm;
-                    }
-                    mask_g = static_cast<uint8_t*>(
-                        (hit == 0) ? rs.attn_mask_dev.ptr() : rs.attn_mask_tail_dev.ptr());
                 } else {
                     mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
                              (static_cast<size_t>(g) * static_cast<size_t>(steps) +
