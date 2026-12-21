@@ -461,7 +461,7 @@ struct RankState {
     DevMem gdn_wy_qk, gdn_wy_kk, gdn_wy_wk, gdn_wy_uk, gdn_wy_gk;
     DevMem gdn_wy_h, gdn_wy_vnew, gdn_wy_o, gdn_wy_s0, gdn_wy_sf, gdn_wy_st16;
     int gdn_wy_cap_t = 0;
-    int wy_slot0 = 0;
+    int wy_slots[8] = {0,0,0,0,0,0,0,0};
     DevMem gate_a_f32, gate_b_f32, gate_c_f32, gate_d_f32, gate_beta_f16;
     DevMem y_send, y_recv;
     DevMem qkv_out, q_norm_b, q_rope_b, k_norm_b, k_rope_b;
@@ -5869,7 +5869,7 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                 rs.gdn_seq_ones_i32.ptr(), rs.gdn_sidx_slot_i32.ptr(), rs.gate_d_f32.ptr(),
                 nullptr, rs.gdn_o_out.ptr(), G, nk_l, nv_l, dh, rs.slots, G, inv_sqrt_dh))
             return fail(rs, "recurrent_gdn_v310 rows S1");
-    } else if (!alt_mode && kGdnPrefillChunkRows > 1 && G == 1) {
+    } else if (!alt_mode && kGdnPrefillChunkRows > 1 && G >= 1 && G <= 8 && (G == 1 || (steps >= 64 && CustomOps310::instance().has_gdn_wy_v310()))) {
         static const bool kGdnWyPrefill = []() {
             const char* e = std::getenv("PROTO_GDN_WY_PREFILL");
             return !(e && e[0] == '0');
@@ -5909,8 +5909,10 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                 if (buf_ok) rs.gdn_wy_cap_t = static_cast<int>(cap_need);
             }
             if (buf_ok) {
-                const int64_t slot0 = std::max(0, std::min(rs.slots - 1, rs.wy_slot0));
                 const int64_t s_elems = static_cast<int64_t>(nv_l) * dh * dh;
+                for (int gg = 0; gg < G; ++gg) {
+                const int64_t ro = static_cast<int64_t>(gg) * steps;
+                const int64_t slot0 = std::max(0, std::min(rs.slots - 1, rs.wy_slots[gg]));
                 void* s_ptr = off16(rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
                                     slot0 * s_elems);
                 if (!op_muls_v(st, ws,
@@ -5922,9 +5924,9 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                                ACL_FLOAT16, nd_dense(rs.gdn_wy_s0.ptr(), {nv_l, dh, dh}),
                                ACL_FLOAT))
                     return fail(rs, "gdn wy init state prep");
-                if (!op_chunk_gdn_wy_v310(st, ws, rs.gdn_l2q.ptr(), rs.gdn_l2k.ptr(),
-                                          rs.gdn_bv.ptr(), rs.gate_d_f32.ptr(),
-                                          rs.gate_beta_f16.ptr(), rs.gdn_wy_qk.ptr(),
+                if (!op_chunk_gdn_wy_v310(st, ws, off16(rs.gdn_l2q.ptr(), ro*kd_l), off16(rs.gdn_l2k.ptr(), ro*kd_l),
+                                          off16(rs.gdn_bv.ptr(), ro*vd_l), off32(rs.gate_d_f32.ptr(), ro*nv_l),
+                                          off16(rs.gate_beta_f16.ptr(), ro*nv_l), rs.gdn_wy_qk.ptr(),
                                           rs.gdn_wy_kk.ptr(), rs.gdn_wy_wk.ptr(),
                                           rs.gdn_wy_uk.ptr(), rs.gdn_wy_gk.ptr(),
                                           1, T_wy, nk_l, nv_l, dh, kWyChunk))
@@ -5953,24 +5955,25 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                 if (!op_muls_v(st, ws,
                                nd_strided(rs.gdn_wy_o.ptr(), {T_wy, nv_l, dh},
                                           {dh, T_wy * dh, 1}, {nv_l, T_wy, dh}, 0),
-                               1.0f, nd_dense(rs.gdn_o_out.ptr(), {T_wy, nv_l, dh}),
+                               1.0f, nd_dense(off16(rs.gdn_o_out.ptr(), ro*vd_l), {T_wy, nv_l, dh}),
                                ACL_FLOAT16))
                     return fail(rs, "gdn wy out transpose");
                 if (steps > T_wy) {
                     const int rem = static_cast<int>(steps - T_wy);
-                    int32_t* sidx = static_cast<int32_t*>(rs.gdn_sidx_slot_i32.ptr());
+                    int32_t* sidx = reinterpret_cast<int32_t*>(off32(rs.gdn_sidx_slot_i32.ptr(), ro));
                     if (!op_recurrent_gdn_v310(
-                            st, ws, off16(rs.gdn_l2q.ptr(), T_wy * kd_l),
-                            off16(rs.gdn_l2k.ptr(), T_wy * kd_l),
-                            off16(rs.gdn_bv.ptr(), T_wy * vd_l),
-                            off16(rs.gate_beta_f16.ptr(), T_wy * nv_l),
+                            st, ws, off16(rs.gdn_l2q.ptr(), (ro+T_wy) * kd_l),
+                            off16(rs.gdn_l2k.ptr(), (ro+T_wy) * kd_l),
+                            off16(rs.gdn_bv.ptr(), (ro+T_wy) * vd_l),
+                            off16(rs.gate_beta_f16.ptr(), (ro+T_wy) * nv_l),
                             rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
                             off32(rs.gdn_seq_chunk_i32.ptr(),
                                   static_cast<int64_t>(rem) * kMaxBatch),
-                            sidx, off32(rs.gate_d_f32.ptr(), T_wy * nv_l), nullptr,
-                            off16(rs.gdn_o_out.ptr(), T_wy * vd_l), rem, nk_l, nv_l,
+                            sidx, off32(rs.gate_d_f32.ptr(), (ro+T_wy) * nv_l), nullptr,
+                            off16(rs.gdn_o_out.ptr(), (ro+T_wy) * vd_l), rem, nk_l, nv_l,
                             dh, rs.slots, 1, inv_sqrt_dh))
                         return fail(rs, "recurrent_gdn_v310 rows G1 wy tail");
+                }
                 }
                 wy_done = true;
             }
@@ -6898,7 +6901,7 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
                 : rs.kv_gather_idx_i32.copy_h2d_async(
                       kv_gather_idx_host.data(),
                       static_cast<size_t>(nkv_local) * static_cast<size_t>(G) * 4u, st);
-        rs.wy_slot0 = gdn_sidx_host.empty() ? 0 : gdn_sidx_host[0];
+        for (int g = 0; g < std::min(G, 8); ++g) { size_t ix = (size_t)g * (size_t)steps; rs.wy_slots[g] = ix < gdn_sidx_host.size() ? gdn_sidx_host[ix] : 0; }
         if (!rs.embed_stage.copy_h2d_async(
                 embed_host.data(), static_cast<size_t>(R) * static_cast<size_t>(W) * 2u,
                 st) ||
