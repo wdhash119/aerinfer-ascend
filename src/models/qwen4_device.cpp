@@ -3122,10 +3122,20 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const Q
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
     if (nkv_l == 1) {
         // TP=2 (single local KV head): slot 0's [0..S-1] is contiguous at
-        // offset 0 of kvk/kvv, so windowed S=Sm_eff reads directly in place (or dequantizes when kv_i8).
+        // offset 0 of kvk/kvv, so windowed S=Sm_eff reads directly in place.
+        // For INT8 KV on decode/verify (Tb*Gq <= 64 << hd=256), skip the [S,hd]
+        // dequant multiply and instead scale scores/probs by [1,S] s_k/s_v
+        // (6.4x-32x less bandwidth).
         void* kptr = kvk.ptr();
         void* vptr = kvv.ptr();
-        if (rs.kv_i8) {
+        const bool kv_read_scale = rs.kv_i8 && (static_cast<int64_t>(Tb) * Gq <= 64);
+        if (kv_read_scale) {
+            if (!op_cast(st, ws, kvk.ptr(), ACL_INT8, rs.row_kv_k.ptr(), ACL_FLOAT16, {S, hd}) ||
+                !op_cast(st, ws, kvv.ptr(), ACL_INT8, rs.row_kv_v.ptr(), ACL_FLOAT16, {S, hd}))
+                return fail(rs, "cast kv i8 T2");
+            kptr = rs.row_kv_k.ptr();
+            vptr = rs.row_kv_v.ptr();
+        } else if (rs.kv_i8) {
             if (!kv_dequant_rows_i8(st, ws, kvk.ptr(), rs.cur_kv_ks->ptr(), rs.row_kv_k.ptr(), S, hd) ||
                 !kv_dequant_rows_i8(st, ws, kvv.ptr(), rs.cur_kv_vs->ptr(), rs.row_kv_v.ptr(), S, hd))
                 return fail(rs, "dequant kv i8 T2");
@@ -3135,6 +3145,11 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const Q
         const size_t cap = rs.scores_f16.bytes() / 2u;
         const int tile_t = std::max(
             1, static_cast<int>(cap / (static_cast<size_t>(Gq) * static_cast<size_t>(S))));
+        if (kv_read_scale) {
+            if (!op_muls(st, ws, rs.cur_kv_ks->ptr(), scale, rs.row_kv_s_tmp.ptr(),
+                         {S}, ACL_FLOAT16))
+                return fail(rs, "op_muls(ks scale T2)");
+        }
         for (int t0 = 0; t0 < Tb; t0 += tile_t) {
             const int t_cur = std::min(tile_t, Tb - t0);
             const int64_t Mrows = static_cast<int64_t>(t_cur) * Gq;
@@ -3147,9 +3162,15 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const Q
             if (!op_bmm(st, ws, qptr, kptr, rs.scores_f16.ptr(), 1, Mrows, hd,
                         S, true, ACL_FLOAT16))
                 return fail(rs, "bmm(scores T2)");
-            if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), {Mrows, S},
-                         ACL_FLOAT16))
-                return fail(rs, "op_muls(scores T2)");
+            if (kv_read_scale) {
+                if (!op_mul(st, ws, rs.scores_f16.ptr(), rs.row_kv_s_tmp.ptr(),
+                            rs.scores_s.ptr(), {Mrows, S}, {1, S}, {Mrows, S}, ACL_FLOAT16))
+                    return fail(rs, "op_mul(scores ks T2)");
+            } else {
+                if (!op_muls(st, ws, rs.scores_f16.ptr(), scale, rs.scores_s.ptr(), {Mrows, S},
+                             ACL_FLOAT16))
+                    return fail(rs, "op_muls(scores T2)");
+            }
             if (!op_cast(st, ws, rs.scores_s.ptr(), ACL_FLOAT16, rs.scores_f32.ptr(), ACL_FLOAT,
                          {Mrows, S}))
                 return fail(rs, "op_cast(scores T2)");
@@ -3162,9 +3183,18 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const Q
             if (!op_cast(st, ws, rs.probs_f32.ptr(), ACL_FLOAT, rs.probs_f16.ptr(), ACL_FLOAT16,
                          {Mrows, S}))
                 return fail(rs, "op_cast(probs T2)");
-            if (!op_bmm(st, ws, rs.probs_f16.ptr(), vptr, aptr, 1, Mrows, S, hd,
-                        false, ACL_FLOAT16))
-                return fail(rs, "bmm(pv T2)");
+            if (kv_read_scale) {
+                if (!op_mul(st, ws, rs.probs_f16.ptr(), rs.cur_kv_vs->ptr(),
+                            rs.scores_s.ptr(), {Mrows, S}, {1, S}, {Mrows, S}, ACL_FLOAT16))
+                    return fail(rs, "op_mul(probs vs T2)");
+                if (!op_bmm(st, ws, rs.scores_s.ptr(), vptr, aptr, 1, Mrows, S, hd,
+                            false, ACL_FLOAT16))
+                    return fail(rs, "bmm(pv T2)");
+            } else {
+                if (!op_bmm(st, ws, rs.probs_f16.ptr(), vptr, aptr, 1, Mrows, S, hd,
+                            false, ACL_FLOAT16))
+                    return fail(rs, "bmm(pv T2)");
+            }
         }
     } else {
         for (int t = 0; t < Tb; ++t) {
