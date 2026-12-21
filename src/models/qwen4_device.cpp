@@ -4450,32 +4450,24 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
     if (!op_cast(st, ws, rs.moe_router_f16.ptr(), ACL_FLOAT16, rs.moe_router_f32.ptr(),
                  ACL_FLOAT, {Tb, E}))
         return fail(rs, "moe cast router T");
-    if (!op_softmax_last(st, ws, rs.moe_router_f32.ptr(), rs.moe_probs_f32.ptr(), {Tb, E},
-                         ACL_FLOAT))
-        return fail(rs, "moe softmax router T");
-    if (!op_topk_last(st, ws, rs.moe_probs_f32.ptr(), rs.moe_topk_vals_f32.ptr(),
+    // Mathematically identical to softmax->topk->renorm: softmax is strictly
+    // monotonic, so topk(logits) followed by softmax([Tb, tk]) gives the exact
+    // same expert indices and normalized weights with a 32x smaller softmax
+    // and without the separate reduce_sum + div launches.
+    if (!op_topk_last(st, ws, rs.moe_router_f32.ptr(), rs.moe_topk_vals_f32.ptr(),
                       rs.moe_topk_idx_i64.ptr(), Tb, E, tk, ACL_FLOAT))
         return fail(rs, "moe topk T");
     if (!op_cast(st, ws, rs.moe_topk_idx_i64.ptr(), ACL_INT64, rs.moe_topk_idx_i32.ptr(),
                  ACL_INT32, {Tb, tk}))
         return fail(rs, "moe cast idx T");
-    if (!op_reduce_sum(st, ws, rs.moe_topk_vals_f32.ptr(), rs.moe_sum_f32.ptr(), {Tb, tk},
-                       {Tb, 1}, 1, true, ACL_FLOAT))
-        return fail(rs, "moe reduce topk sum T");
-    if (!op_div(st, ws, rs.moe_topk_vals_f32.ptr(), rs.moe_sum_f32.ptr(), rs.moe_w_f32.ptr(),
-                {Tb, tk}, {Tb, 1}, {Tb, tk}, ACL_FLOAT))
-        return fail(rs, "moe div topk weights T");
+    if (!op_softmax_last(st, ws, rs.moe_topk_vals_f32.ptr(), rs.moe_w_f32.ptr(), {Tb, tk},
+                         ACL_FLOAT))
+        return fail(rs, "moe softmax topk T");
     prof_mark(rs, st, 18, pprev);  // moe router/topk/weights
     if (!matmul_run(rs, st, ws, mw0.sgin, x, rs.moe_sgin_f16.ptr(), Tb)) return false;
-    if (!op_cast(st, ws, rs.moe_sgin_f16.ptr(), ACL_FLOAT16, rs.moe_sgin_f32.ptr(), ACL_FLOAT,
-                 {Tb, 16}))
-        return fail(rs, "moe cast sgin T");
-    if (!op_sigmoid(st, ws, rs.moe_sgin_f32.ptr(), rs.moe_sgin_sig_f32.ptr(), {Tb, 16},
-                    ACL_FLOAT))
+    if (!op_sigmoid(st, ws, rs.moe_sgin_f16.ptr(), rs.moe_sgin_sig_f16.ptr(), {Tb, 16},
+                    ACL_FLOAT16))
         return fail(rs, "moe sigmoid sgin T");
-    if (!op_cast(st, ws, rs.moe_sgin_sig_f32.ptr(), ACL_FLOAT, rs.moe_sgin_sig_f16.ptr(),
-                 ACL_FLOAT16, {Tb, 16}))
-        return fail(rs, "moe cast sgin sig T");
     static const bool kMoeGroupedPrefill = []() {
         const char* e = std::getenv("PROTO_MOE_GROUPED_PREFILL");
         return !(e && e[0] == '0');
