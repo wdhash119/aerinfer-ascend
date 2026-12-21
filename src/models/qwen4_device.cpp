@@ -405,8 +405,12 @@ struct RankState {
     DevMem rope_mat;     // fp16 [kMaxBatch, hd_q, hd_q]
     DevMem embed_stage;  // fixed staging fp16 [kMaxBatch, W] (H2D refreshed per step)
     DevMem attn_mask_dev; // fixed staging fp32 [min(kMaxBatch,64), G_q, max_seq]
+    DevMem attn_mask_tail_dev; // lazy 2nd tile slot for >16K prefill (avoids 22x thrash)
     std::vector<float> attn_mask_tile_host; // lazy per-rank host tile when Sm > 16384
-    int mask_tile_g = -1, mask_tile_s0 = -1, mask_tile_scur = -1, mask_tile_sm = -1;
+    int mask_tile_g[2] = {-1, -1};
+    int mask_tile_s0[2] = {-1, -1};
+    int mask_tile_scur[2] = {-1, -1};
+    int mask_tile_sm[2] = {-1, -1};
     DevMem kv_idx_i32;    // fixed staging int32 [kMaxBatch, nkv_l, 3] {head, slot, pos}
     DevMem gconv_idx_slot_i32;  // staged int32 [kMaxBatch] slot per row (conv cache idx)
     DevMem gdn_sidx_slot_i32;   // staged int32 [kMaxBatch] slot per row (GDN state idx)
@@ -6569,9 +6573,24 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                 if (mask_tiled) {
                     const int row_base = g * steps + s0;
                     const size_t tile_elems = static_cast<size_t>(s_cur) * row_mask_elems;
-                    // Reuse the uploaded tile across all 11 QSA layers when identical.
-                    if (rs.mask_tile_g != g || rs.mask_tile_s0 != s0 ||
-                        rs.mask_tile_scur != s_cur || rs.mask_tile_sm != Sm) {
+                    const size_t tile_bytes = tile_elems * 4u;
+                    // 2-slot device cache: keeps slot 0 pinned to (g=0,s0=0) and slot 1
+                    // for the tail tile so all 11 QSA layers reuse both tiles (2 vs 22 H2D).
+                    int hit = -1;
+                    for (int cs = 0; cs < 2; ++cs) {
+                        if (rs.mask_tile_g[cs] == g && rs.mask_tile_s0[cs] == s0 &&
+                            rs.mask_tile_scur[cs] == s_cur && rs.mask_tile_sm[cs] == Sm) {
+                            hit = cs;
+                            break;
+                        }
+                    }
+                    if (hit < 0) {
+                        hit = (g == 0 && s0 == 0) ? 0 : 1;
+                        DevMem& dst_dev = (hit == 0) ? rs.attn_mask_dev : rs.attn_mask_tail_dev;
+                        if (hit == 1 && dst_dev.bytes() < tile_bytes) {
+                            if (!dst_dev.alloc(tile_bytes))
+                                return fail(rs, "attn_mask_tail_dev alloc");
+                        }
                         if (rs.attn_mask_tile_host.size() < tile_elems) {
                             rs.attn_mask_tile_host.resize(tile_elems);
                         }
@@ -6591,16 +6610,17 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                                             md, row_bytes);
                             }
                         }
-                        if (aclrtMemcpy(rs.attn_mask_dev.ptr(), rs.attn_mask_dev.bytes(),
-                                        rs.attn_mask_tile_host.data(), tile_elems * 4u,
+                        if (aclrtMemcpy(dst_dev.ptr(), dst_dev.bytes(),
+                                        rs.attn_mask_tile_host.data(), tile_bytes,
                                         ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS)
                             return fail(rs, "attn_mask tiled h2d");
-                        rs.mask_tile_g = g;
-                        rs.mask_tile_s0 = s0;
-                        rs.mask_tile_scur = s_cur;
-                        rs.mask_tile_sm = Sm;
+                        rs.mask_tile_g[hit] = g;
+                        rs.mask_tile_s0[hit] = s0;
+                        rs.mask_tile_scur[hit] = s_cur;
+                        rs.mask_tile_sm[hit] = Sm;
                     }
-                    mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr());
+                    mask_g = static_cast<uint8_t*>(
+                        (hit == 0) ? rs.attn_mask_dev.ptr() : rs.attn_mask_tail_dev.ptr());
                 } else {
                     mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
                              (static_cast<size_t>(g) * static_cast<size_t>(steps) +
@@ -6856,10 +6876,12 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
     const int R_mask = G * steps;
     rows_pos_host.assign(positions.data(), positions.data() + R_mask);
     for (int rr_i = 0; rr_i < world; ++rr_i) {
-        ranks[rr_i]->mask_tile_g = -1;
-        ranks[rr_i]->mask_tile_s0 = -1;
-        ranks[rr_i]->mask_tile_scur = -1;
-        ranks[rr_i]->mask_tile_sm = -1;
+        for (int cs = 0; cs < 2; ++cs) {
+            ranks[rr_i]->mask_tile_g[cs] = -1;
+            ranks[rr_i]->mask_tile_s0[cs] = -1;
+            ranks[rr_i]->mask_tile_scur[cs] = -1;
+            ranks[rr_i]->mask_tile_sm[cs] = -1;
+        }
     }
     const size_t mask_need_elems = static_cast<size_t>(R_mask) * static_cast<size_t>(G_q) *
                                    static_cast<size_t>(Sm_eff);
