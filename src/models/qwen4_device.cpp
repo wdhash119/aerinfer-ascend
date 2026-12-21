@@ -405,6 +405,8 @@ struct RankState {
     DevMem rope_mat;     // fp16 [kMaxBatch, hd_q, hd_q]
     DevMem embed_stage;  // fixed staging fp16 [kMaxBatch, W] (H2D refreshed per step)
     DevMem attn_mask_dev; // fixed staging fp32 [min(kMaxBatch,64), G_q, max_seq]
+    std::vector<float> attn_mask_tile_host; // lazy per-rank host tile when Sm > 16384
+    int mask_tile_g = -1, mask_tile_s0 = -1, mask_tile_scur = -1, mask_tile_sm = -1;
     DevMem kv_idx_i32;    // fixed staging int32 [kMaxBatch, nkv_l, 3] {head, slot, pos}
     DevMem gconv_idx_slot_i32;  // staged int32 [kMaxBatch] slot per row (conv cache idx)
     DevMem gdn_sidx_slot_i32;   // staged int32 [kMaxBatch] slot per row (GDN state idx)
@@ -879,7 +881,7 @@ struct DeviceQwen4Executor::Impl {
                 }
             }
             const double t_build0 = now_ms();
-            if (!tp.init(opts.tp, 128u << 20)) {
+            if (!tp.init(opts.tp, 256u << 20)) {
                 throw std::runtime_error("Tp2Context::init failed");
             }
             world = tp.world_size();
@@ -6567,29 +6569,37 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                 if (mask_tiled) {
                     const int row_base = g * steps + s0;
                     const size_t tile_elems = static_cast<size_t>(s_cur) * row_mask_elems;
-                    // Per-rank/thread buffer avoids races between TP=2 workers and
-                    // allocates zero RAM unless Sm > 16384 at chunk=512.
-                    thread_local std::vector<float> tl_mask;
-                    if (tl_mask.size() < tile_elems) tl_mask.resize(tile_elems);
-                    #pragma omp parallel for schedule(static) if(s_cur >= 8 && Sm >= 256)
-                    for (int rr = 0; rr < s_cur; ++rr) {
-                        const int pos = rows_pos_host[static_cast<size_t>(row_base + rr)];
-                        const int upto = (pos < Sm) ? pos : Sm - 1;
-                        float* md = tl_mask.data() +
-                                    static_cast<size_t>(rr) * row_mask_elems;
-                        const size_t n_valid = static_cast<size_t>(upto + 1);
-                        const size_t n_masked = static_cast<size_t>(Sm - (upto + 1));
-                        std::memset(md, 0, n_valid * sizeof(float));
-                        if (n_masked > 0) std::fill_n(md + n_valid, n_masked, neg_mask);
-                        const size_t row_bytes = static_cast<size_t>(Sm) * sizeof(float);
-                        for (int gq = 1; gq < Gq; ++gq) {
-                            std::memcpy(md + static_cast<size_t>(gq) * static_cast<size_t>(Sm),
-                                        md, row_bytes);
+                    // Reuse the uploaded tile across all 11 QSA layers when identical.
+                    if (rs.mask_tile_g != g || rs.mask_tile_s0 != s0 ||
+                        rs.mask_tile_scur != s_cur || rs.mask_tile_sm != Sm) {
+                        if (rs.attn_mask_tile_host.size() < tile_elems) {
+                            rs.attn_mask_tile_host.resize(tile_elems);
                         }
+                        aclrtSynchronizeStream(st);
+                        for (int rr = 0; rr < s_cur; ++rr) {
+                            const int pos = rows_pos_host[static_cast<size_t>(row_base + rr)];
+                            const int upto = (pos < Sm) ? pos : Sm - 1;
+                            float* md = rs.attn_mask_tile_host.data() +
+                                        static_cast<size_t>(rr) * row_mask_elems;
+                            const size_t n_valid = static_cast<size_t>(upto + 1);
+                            const size_t n_masked = static_cast<size_t>(Sm - (upto + 1));
+                            std::memset(md, 0, n_valid * sizeof(float));
+                            if (n_masked > 0) std::fill_n(md + n_valid, n_masked, neg_mask);
+                            const size_t row_bytes = static_cast<size_t>(Sm) * sizeof(float);
+                            for (int gq = 1; gq < Gq; ++gq) {
+                                std::memcpy(md + static_cast<size_t>(gq) * static_cast<size_t>(Sm),
+                                            md, row_bytes);
+                            }
+                        }
+                        if (aclrtMemcpy(rs.attn_mask_dev.ptr(), rs.attn_mask_dev.bytes(),
+                                        rs.attn_mask_tile_host.data(), tile_elems * 4u,
+                                        ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS)
+                            return fail(rs, "attn_mask tiled h2d");
+                        rs.mask_tile_g = g;
+                        rs.mask_tile_s0 = s0;
+                        rs.mask_tile_scur = s_cur;
+                        rs.mask_tile_sm = Sm;
                     }
-                    if (!rs.attn_mask_dev.copy_h2d_async(
-                            tl_mask.data(), tile_elems * 4u, st))
-                        return fail(rs, "attn_mask tiled h2d");
                     mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr());
                 } else {
                     mask_g = static_cast<uint8_t*>(rs.attn_mask_dev.ptr()) +
@@ -6845,6 +6855,12 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
     // qsa_forward_core_rows using rows_pos_host.
     const int R_mask = G * steps;
     rows_pos_host.assign(positions.data(), positions.data() + R_mask);
+    for (int rr_i = 0; rr_i < world; ++rr_i) {
+        ranks[rr_i]->mask_tile_g = -1;
+        ranks[rr_i]->mask_tile_s0 = -1;
+        ranks[rr_i]->mask_tile_scur = -1;
+        ranks[rr_i]->mask_tile_sm = -1;
+    }
     const size_t mask_need_elems = static_cast<size_t>(R_mask) * static_cast<size_t>(G_q) *
                                    static_cast<size_t>(Sm_eff);
     const bool mask_fits_upfront = (mask_need_elems <= attn_mask_host.size());
