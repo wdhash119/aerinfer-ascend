@@ -4696,19 +4696,15 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
         }
         }
         prof_mark(rs, st, 20, pprev);  // moe routed gate_up/swiglu/down
-        if (!op_cast(st, ws, rs.moe_down_out_f16.ptr(), ACL_FLOAT16, rs.moe_routed_f32.ptr(),
-                     ACL_FLOAT, {Tb, tk, Hn}))
-            return fail(rs, "moe cast down out T");
-        if (!op_mul(st, ws, rs.moe_routed_f32.ptr(), rs.moe_w_f32.ptr(),
-                    rs.moe_weighted_f32.ptr(), {Tb, tk, Hn}, {Tb, tk, 1}, {Tb, tk, Hn},
-                    ACL_FLOAT))
-            return fail(rs, "moe mul router weights T");
-        if (!op_reduce_sum(st, ws, rs.moe_weighted_f32.ptr(), rs.moe_routed_sum_f32.ptr(),
-                           {Tb, tk, Hn}, {Tb, Hn}, 1, false, ACL_FLOAT))
-            return fail(rs, "moe reduce routed sum T");
-        if (!op_cast(st, ws, rs.moe_routed_sum_f32.ptr(), ACL_FLOAT,
-                     rs.moe_routed_sum_f16.ptr(), ACL_FLOAT16, {Tb, Hn}))
-            return fail(rs, "moe cast routed sum T");
+        // Weighted sum of tk experts via FP16 BMM (FP32 Cube accumulate) instead of
+        // 4 full FP32 vector passes (18 MB vs 152 MB HBM traffic per layer at Tb=512).
+        // Reuse moe_routed_f32 scratch for the tiny [Tb, tk] FP16 router weights.
+        if (!op_cast(st, ws, rs.moe_w_f32.ptr(), ACL_FLOAT,
+                     rs.moe_routed_f32.ptr(), ACL_FLOAT16, {Tb, tk}))
+            return fail(rs, "moe cast router weights f16 T");
+        if (!op_bmm(st, ws, rs.moe_routed_f32.ptr(), rs.moe_down_out_f16.ptr(),
+                    rs.moe_routed_sum_f16.ptr(), Tb, 1, tk, Hn, false, ACL_FLOAT16))
+            return fail(rs, "moe weighted sum bmm T");
         prof_mark(rs, st, 21, pprev);  // moe weighted sum
         if (!matmul_run(rs, st, ws, mw.sgu, x, rs.moe_sgu_out.ptr(), Tb)) return false;
         if (!op_silu_v(st, ws,
