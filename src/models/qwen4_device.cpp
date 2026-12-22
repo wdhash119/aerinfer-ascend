@@ -6713,8 +6713,32 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                 if (rs.tail_mask_fn) { use_tail_mask = true; tail_pos0 = p0; }
             }
         }
-        const int tile_steps = std::max(
-            1, static_cast<int>(sc_cap / row_mask_elems));
+        static const bool s_env_bp = [](){const char* e=std::getenv("PROTO_QSA_BMM_PAD");return !e||e[0]!='0';}();
+        int sm_bmm = Sm;
+        if (use_tail_mask && s_env_bp) {
+            int pad = 0;
+            switch (Sm) {
+                case 39936: case 40960: case 43008: case 46080: case 50176: case 51200:
+                case 52224: case 55296: case 56320: case 57344: case 58368: case 61440:
+                case 66560: case 73728: case 76800: case 78848: case 81920: case 82944:
+                case 86016: case 90112: case 92160: case 93184: case 98304: case 100352:
+                case 102400: case 107520: case 112640: case 116736: case 121856: case 122880:
+                    pad = 64; break;
+                case 49152: case 71680: case 79872: case 110592: case 114688:
+                    pad = 256; break;
+                case 104448: case 106496: case 119808: case 128000:
+                    pad = 512; break;
+                default: break;
+            }
+            if (pad > 0 && Sm + pad <= max_seq &&
+                static_cast<size_t>(Gq) * static_cast<size_t>(Sm + pad) <= sc_cap)
+                sm_bmm = Sm + pad;
+        }
+        int tile_steps = std::max(1, static_cast<int>(
+            sc_cap / (static_cast<size_t>(Gq) * static_cast<size_t>(sm_bmm))));
+        // Lock Mrows=512 (tile_steps=64) when tail_mask + bmm_pad are active so every
+        // chunk divides evenly with no uneven M=936/904 tiling cliffs in QK^T or PV.
+        if (use_tail_mask && s_env_bp && tile_steps > 64) tile_steps = 64;
         // Pre-scale Q once out-of-place into dead q_norm_b scratch instead of
         // scaling the huge [Mrows, Sm] scores_f16 tensor on every tile.
         if (!op_muls(st, ws, rs.q_rope_b.ptr(), scale, rs.q_norm_b.ptr(),
@@ -6819,19 +6843,24 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                              (static_cast<size_t>(g) * static_cast<size_t>(steps) +
                               static_cast<size_t>(s0)) * row_mask_elems * 4u;
                 }
+                const int sm_cur = use_tail_mask ? sm_bmm : Sm;
                 if (!op_bmm(st, ws, qgrp, const_cast<void*>(krow), rs.scores_f16.ptr(), 1, Mrows,
-                            hd, Sm, true, ACL_FLOAT16))
+                            hd, sm_cur, true, ACL_FLOAT16))
                     return fail(rs, "bmm(scores rows)");
                 void* pv_p = rs.probs_f16.ptr();
                 if (use_tail_mask) {
                     struct TMArgs { void* s; int64_t M, Sm, Gq, pos0; };
-                    TMArgs tma{rs.scores_f16.ptr(), Mrows, static_cast<int64_t>(Sm),
+                    if (sm_cur > Sm && g == 0 && s0 == 0) {
+                        const size_t pb = static_cast<size_t>(sm_cur - Sm) * hd * 2u;
+                        aclrtMemsetAsync(const_cast<uint8_t*>(off16(vrow, static_cast<int64_t>(Sm) * hd)), pb, 0, pb, st);
+                    }
+                    TMArgs tma{rs.scores_f16.ptr(), Mrows, static_cast<int64_t>(sm_cur),
                                static_cast<int64_t>(Gq), tail_pos0 + s0};
                     if (aclrtLaunchKernelWithHostArgs(rs.tail_mask_fn, 8, st, nullptr,
                                                       &tma, sizeof(tma), nullptr, 0) != ACL_SUCCESS)
                         return fail(rs, "qsa_tail_mask_f16");
                     if (!op_softmax_last(st, ws, rs.scores_f16.ptr(), rs.scores_f16.ptr(),
-                                         {Mrows, Sm}, ACL_FLOAT16))
+                                         {Mrows, sm_cur}, ACL_FLOAT16))
                         return fail(rs, "op_softmax(scores f16)");
                     pv_p = rs.scores_f16.ptr();
                 } else if (mask_tiled) {
@@ -6859,7 +6888,7 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                         return fail(rs, "op_cast(probs rows)");
                 }
                 if (!op_bmm(st, ws, pv_p, const_cast<void*>(vrow),
-                            off16(rs.attn_b.ptr(), qoff), 1, Mrows, Sm, hd, false, ACL_FLOAT16))
+                            off16(rs.attn_b.ptr(), qoff), 1, Mrows, sm_cur, hd, false, ACL_FLOAT16))
                     return fail(rs, "bmm(pv rows)");
             }
         }
