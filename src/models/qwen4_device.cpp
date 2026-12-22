@@ -125,7 +125,7 @@ constexpr int kMaxCkpt = 7;
 constexpr int kBatchT = 2;
 // Phase 6/7: maximum batch rows (slots <= 8; Phase 7 generic row batches up
 // to 32 rows). Only scratch/staging capacities scale with this constant.
-constexpr int kMaxBatch = 1024;
+constexpr int kMaxBatch = 2048;
 // Phase 7/11A: per-group rollback alt state (up to 8 groups x 2 snapshots for
 // K=2 / steps=3 multi-slot verify).
 constexpr int kAltGroups = 8;
@@ -889,7 +889,7 @@ struct DeviceQwen4Executor::Impl {
                 }
             }
             const double t_build0 = now_ms();
-            if (!tp.init(opts.tp, 256u << 20)) {
+            if (!tp.init(opts.tp, 512u << 20)) {
                 throw std::runtime_error("Tp2Context::init failed");
             }
             world = tp.world_size();
@@ -4485,7 +4485,7 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
     }();
     const int R_tot = Tb * tk;
     const bool use_grouped =
-        kMoeGroupedPrefill && Tb >= kMoeGroupedMinRows && R_tot <= 8192 && (Wml >= 256);
+        kMoeGroupedPrefill && Tb >= kMoeGroupedMinRows && R_tot <= 16384 && (Wml >= 256);
 
     if (use_grouped) {
         // Phase 14: eager multi-row prefill grouped MoE path.
@@ -6723,7 +6723,12 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                 case 66560: case 73728: case 76800: case 78848: case 81920: case 82944:
                 case 86016: case 90112: case 92160: case 93184: case 98304: case 100352:
                 case 102400: case 107520: case 112640: case 116736: case 121856: case 122880:
+                case 37376: case 38400: case 53760: case 59904: case 65024: case 69120:
+                case 73216: case 75264: case 84480: case 87552: case 89600: case 99840:
+                case 113152: case 115200: case 124416: case 125440: case 126464: case 130560:
                     pad = 64; break;
+                case 78336:
+                    pad = 128; break;
                 case 49152: case 71680: case 79872: case 110592: case 114688:
                     pad = 256; break;
                 case 104448: case 106496: case 119808: case 128000:
