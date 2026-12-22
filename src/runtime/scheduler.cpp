@@ -24,6 +24,8 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <filesystem>
 #include <deque>
 #include <future>
 #include <mutex>
@@ -144,6 +146,9 @@ struct Scheduler::Impl {
         std::chrono::steady_clock::time_point t_last_pf_log{};  // prefill progress log throttle
         bool has_first_tok = false;
         int64_t spec_drafted = 0, spec_accepted = 0;
+        std::vector<float> cached_last_logits;
+        std::shared_ptr<models::DeviceQwen4Executor::SlotStateSnapshot> exact_hit_snap;
+        bool need_prefix_save = false;
     };
 
     models::DeviceQwen4Executor& ex;
@@ -176,6 +181,13 @@ struct Scheduler::Impl {
     int multi_spec_k5_max_g_ = 0;  // Phase 13: max G_total using K=5 (PROTO_MULTI_SPEC_K5_MAX_G)
     bool mtp_chain_ = true;        // Phase 12B: chained D2D MTP draft (PROTO_MTP_CHAIN=0|1)
     int mtp_warm_cap_ = 256;       // max tail prompt cells warmed for MTP (-1 = full, 0 = skip)
+    bool prefix_cache_ = true;     // PROTO_PREFIX_CACHE=1 (lossless Host-RAM prefix / session hydration)
+    size_t prefix_cache_max_bytes_ = 32ULL << 30;  // PROTO_PREFIX_CACHE_MB (default 32 GiB)
+    int prefix_min_tokens_ = 64;   // PROTO_PREFIX_MIN_TOKENS
+    std::string hydration_dir_;    // PROTO_HYDRATION_DIR (optional disk persistence)
+    std::deque<std::shared_ptr<models::DeviceQwen4Executor::SlotStateSnapshot>> prefix_lru_;
+    size_t prefix_cache_bytes_ = 0;
+    float spec_lossy_g_ = 0.0f;    // OPT-IN LOSSY ONLY (PROTO_SPEC_LOSSY_G, default 0 = strictly lossless)
     bool trace = false;      // PROTO_SCHED_TRACE=1
     bool status_log_ = true; // PROTO_SCHED_LOG=0 to disable
     int status_interval_ms_ = 5000;  // PROTO_SCHED_STATUS_MS (default 5000)
@@ -296,8 +308,8 @@ struct Scheduler::Impl {
         if (prefill_chunk_max_ < 32) prefill_chunk_max_ = 32;
         if (prefill_chunk_max_ > 2048) prefill_chunk_max_ = 2048;
         batch_prefill_ = (parse_int_env("PROTO_BATCH_PREFILL", 1) != 0);
-        pair_max_g_ = parse_int_env("PROTO_PAIR_MAX_G", 8);
-        if (pair_max_g_ > 8) pair_max_g_ = 8;
+        pair_max_g_ = parse_int_env("PROTO_PAIR_MAX_G", 16);
+        if (pair_max_g_ > 16) pair_max_g_ = 16;
         if (pair_max_g_ < 4) pair_max_g_ = 4;
         if (pair_max_g_ > nslots) pair_max_g_ = nslots;
         pair_g2_ = (parse_int_env("PROTO_PAIR_G2", 1) != 0);
@@ -307,9 +319,9 @@ struct Scheduler::Impl {
         multi_spec_k_ = parse_int_env("PROTO_MULTI_SPEC_K", 4);
         if (multi_spec_k_ < 1) multi_spec_k_ = 1;
         if (multi_spec_k_ > 6) multi_spec_k_ = 6;
-        multi_spec_k2_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K2_MAX_G", 4);
+        multi_spec_k2_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K2_MAX_G", 8);
         if (multi_spec_k2_max_g_ < 0) multi_spec_k2_max_g_ = 0;
-        multi_spec_k3_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K3_MAX_G", 4);
+        multi_spec_k3_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K3_MAX_G", 8);
         if (multi_spec_k3_max_g_ < 0) multi_spec_k3_max_g_ = 0;
         multi_spec_k4_max_g_ = parse_int_env("PROTO_MULTI_SPEC_K4_MAX_G", 2);
         if (multi_spec_k4_max_g_ < 0) multi_spec_k4_max_g_ = 0;
@@ -318,6 +330,24 @@ struct Scheduler::Impl {
         mtp_chain_ = (parse_int_env("PROTO_MTP_CHAIN", 1) != 0);
         mtp_warm_cap_ = parse_int_env("PROTO_MTP_WARM_CAP", 256);
         if (mtp_warm_cap_ < -1) mtp_warm_cap_ = -1;
+        prefix_cache_ = (parse_int_env("PROTO_PREFIX_CACHE", 1) != 0);
+        {
+            const int mb = parse_int_env("PROTO_PREFIX_CACHE_MB", 32768);
+            prefix_cache_max_bytes_ = static_cast<size_t>(std::max(64, mb)) << 20;
+        }
+        prefix_min_tokens_ = std::max(16, parse_int_env("PROTO_PREFIX_MIN_TOKENS", 64));
+        if (const char* hd = std::getenv("PROTO_HYDRATION_DIR"); hd && *hd) {
+            hydration_dir_ = hd;
+            std::error_code ec;
+            std::filesystem::create_directories(hydration_dir_, ec);
+        }
+        if (const char* lg = std::getenv("PROTO_SPEC_LOSSY_G"); lg && *lg) {
+            spec_lossy_g_ = std::max(0.0f, static_cast<float>(std::atof(lg)));
+            if (spec_lossy_g_ > 0.0f) {
+                LOG_WARN("scheduler: OPT-IN LOSSY speculative verification active (PROTO_SPEC_LOSSY_G=" +
+                         std::to_string(spec_lossy_g_) + ")");
+            }
+        }
         {
             int cap_pos = parse_int_env("PROTO_DUMMY_CAP", 1024);
             if (cap_pos < 4) cap_pos = 1024;
@@ -595,6 +625,185 @@ struct Scheduler::Impl {
         dummy_pos[static_cast<size_t>(slot)] = 0;
     }
 
+    static uint64_t hash_tokens_fnv1a(const std::vector<int>& ids, size_t n) {
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t v = static_cast<uint64_t>(static_cast<uint32_t>(ids[i]));
+            h ^= v;
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    static bool write_vec_bin(std::ofstream& f, const std::vector<uint8_t>& v) {
+        uint64_t n = v.size();
+        f.write(reinterpret_cast<const char*>(&n), 8);
+        if (n > 0) f.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(n));
+        return f.good();
+    }
+    static bool read_vec_bin(std::ifstream& f, std::vector<uint8_t>& v) {
+        uint64_t n = 0;
+        f.read(reinterpret_cast<char*>(&n), 8);
+        if (!f.good() || n > (4ULL << 30)) return false;
+        v.resize(static_cast<size_t>(n));
+        if (n > 0) f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n));
+        return f.good();
+    }
+
+    void save_snap_to_disk(const models::DeviceQwen4Executor::SlotStateSnapshot& snap) {
+        if (hydration_dir_.empty()) return;
+        const uint64_t h = hash_tokens_fnv1a(snap.token_ids, snap.token_ids.size());
+        char fname[128];
+        std::snprintf(fname, sizeof(fname), "snap_%d_%016llx.aersnp", snap.seq_len,
+                      static_cast<unsigned long long>(h));
+        const std::string final_p = hydration_dir_ + "/" + fname;
+        const std::string tmp_p = final_p + ".tmp";
+        std::ofstream f(tmp_p, std::ios::binary | std::ios::trunc);
+        if (!f) return;
+        const char magic[8] = {'A','E','R','S','N','P','0','1'};
+        f.write(magic, 8);
+        uint32_t slen = static_cast<uint32_t>(snap.seq_len);
+        uint32_t flags = (snap.kv_i8 ? 1u : 0u) | (snap.has_mtp ? 2u : 0u);
+        uint32_t nranks = static_cast<uint32_t>(snap.ranks.size());
+        uint32_t fplen = static_cast<uint32_t>(snap.fingerprint.size());
+        f.write(reinterpret_cast<const char*>(&slen), 4);
+        f.write(reinterpret_cast<const char*>(&flags), 4);
+        f.write(reinterpret_cast<const char*>(&nranks), 4);
+        f.write(reinterpret_cast<const char*>(&fplen), 4);
+        f.write(snap.fingerprint.data(), fplen);
+        uint64_t nt = snap.token_ids.size();
+        f.write(reinterpret_cast<const char*>(&nt), 8);
+        f.write(reinterpret_cast<const char*>(snap.token_ids.data()), static_cast<std::streamsize>(nt * 4));
+        uint64_t nl = snap.last_logits.size(), na = snap.spec_anchor.size();
+        f.write(reinterpret_cast<const char*>(&nl), 8);
+        if (nl) f.write(reinterpret_cast<const char*>(snap.last_logits.data()), static_cast<std::streamsize>(nl * 4));
+        f.write(reinterpret_cast<const char*>(&na), 8);
+        if (na) f.write(reinterpret_cast<const char*>(snap.spec_anchor.data()), static_cast<std::streamsize>(na * 4));
+        for (const auto& rb : snap.ranks) {
+            if (!write_vec_bin(f, rb.gconv) || !write_vec_bin(f, rb.gdn) ||
+                !write_vec_bin(f, rb.ple_hist) || !write_vec_bin(f, rb.kv_k) ||
+                !write_vec_bin(f, rb.kv_v) || !write_vec_bin(f, rb.kv_ks) ||
+                !write_vec_bin(f, rb.kv_vs) || !write_vec_bin(f, rb.mtp_kv_k) ||
+                !write_vec_bin(f, rb.mtp_kv_v) || !write_vec_bin(f, rb.mtp_kv_ks) ||
+                !write_vec_bin(f, rb.mtp_kv_vs)) {
+                f.close();
+                std::error_code ec;
+                std::filesystem::remove(tmp_p, ec);
+                return;
+            }
+        }
+        f.flush();
+        if (!f.good()) {
+            f.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp_p, ec);
+            return;
+        }
+        f.close();
+        std::error_code ec;
+        std::filesystem::rename(tmp_p, final_p, ec);
+    }
+
+    std::shared_ptr<models::DeviceQwen4Executor::SlotStateSnapshot> try_load_snap_from_disk(
+        const std::vector<int>& prompt_ids) {
+        if (hydration_dir_.empty()) return nullptr;
+        const uint64_t h = hash_tokens_fnv1a(prompt_ids, prompt_ids.size());
+        char fname[128];
+        std::snprintf(fname, sizeof(fname), "snap_%zu_%016llx.aersnp", prompt_ids.size(),
+                      static_cast<unsigned long long>(h));
+        const std::string p = hydration_dir_ + "/" + fname;
+        std::ifstream f(p, std::ios::binary);
+        if (!f) return nullptr;
+        char magic[8] = {};
+        f.read(magic, 8);
+        if (std::memcmp(magic, "AERSNP01", 8) != 0) return nullptr;
+        uint32_t slen = 0, flags = 0, nranks = 0, fplen = 0;
+        f.read(reinterpret_cast<char*>(&slen), 4);
+        f.read(reinterpret_cast<char*>(&flags), 4);
+        f.read(reinterpret_cast<char*>(&nranks), 4);
+        f.read(reinterpret_cast<char*>(&fplen), 4);
+        if (!f.good() || fplen > 256 || nranks == 0 || nranks > 8) return nullptr;
+        auto snap = std::make_shared<models::DeviceQwen4Executor::SlotStateSnapshot>();
+        snap->seq_len = static_cast<int>(slen);
+        snap->kv_i8 = (flags & 1u) != 0;
+        snap->has_mtp = (flags & 2u) != 0;
+        snap->fingerprint.resize(fplen);
+        f.read(snap->fingerprint.data(), fplen);
+        if (snap->fingerprint != ex.state_fingerprint()) return nullptr;
+        uint64_t nt = 0;
+        f.read(reinterpret_cast<char*>(&nt), 8);
+        if (nt != prompt_ids.size()) return nullptr;
+        snap->token_ids.resize(static_cast<size_t>(nt));
+        f.read(reinterpret_cast<char*>(snap->token_ids.data()), static_cast<std::streamsize>(nt * 4));
+        if (snap->token_ids != prompt_ids) return nullptr;
+        uint64_t nl = 0, na = 0;
+        f.read(reinterpret_cast<char*>(&nl), 8);
+        if (nl > (16ULL << 20)) return nullptr;
+        snap->last_logits.resize(static_cast<size_t>(nl));
+        if (nl) f.read(reinterpret_cast<char*>(snap->last_logits.data()), static_cast<std::streamsize>(nl * 4));
+        f.read(reinterpret_cast<char*>(&na), 8);
+        if (na > (16ULL << 20)) return nullptr;
+        snap->spec_anchor.resize(static_cast<size_t>(na));
+        if (na) f.read(reinterpret_cast<char*>(snap->spec_anchor.data()), static_cast<std::streamsize>(na * 4));
+        snap->ranks.resize(nranks);
+        for (uint32_t r = 0; r < nranks; ++r) {
+            auto& rb = snap->ranks[r];
+            if (!read_vec_bin(f, rb.gconv) || !read_vec_bin(f, rb.gdn) ||
+                !read_vec_bin(f, rb.ple_hist) || !read_vec_bin(f, rb.kv_k) ||
+                !read_vec_bin(f, rb.kv_v) || !read_vec_bin(f, rb.kv_ks) ||
+                !read_vec_bin(f, rb.kv_vs) || !read_vec_bin(f, rb.mtp_kv_k) ||
+                !read_vec_bin(f, rb.mtp_kv_v) || !read_vec_bin(f, rb.mtp_kv_ks) ||
+                !read_vec_bin(f, rb.mtp_kv_vs)) {
+                return nullptr;
+            }
+        }
+        return snap;
+    }
+
+    std::shared_ptr<models::DeviceQwen4Executor::SlotStateSnapshot> lookup_prefix_cache(
+        const std::vector<int>& prompt_ids) {
+        if (!prefix_cache_ || static_cast<int>(prompt_ids.size()) < prefix_min_tokens_) return nullptr;
+        std::shared_ptr<models::DeviceQwen4Executor::SlotStateSnapshot> best;
+        for (auto it = prefix_lru_.rbegin(); it != prefix_lru_.rend(); ++it) {
+            const auto& s = *it;
+            const size_t sl = static_cast<size_t>(s->seq_len);
+            if (sl > prompt_ids.size()) continue;
+            if (best && s->seq_len <= best->seq_len) continue;
+            if (s->token_ids.size() == sl &&
+                std::memcmp(s->token_ids.data(), prompt_ids.data(), sl * sizeof(int)) == 0) {
+                best = s;
+                if (sl == prompt_ids.size()) break;
+            }
+        }
+        if (!best && !hydration_dir_.empty()) {
+            best = try_load_snap_from_disk(prompt_ids);
+            if (best) insert_prefix_cache(best, /*persist_disk=*/false);
+        }
+        return best;
+    }
+
+    void insert_prefix_cache(std::shared_ptr<models::DeviceQwen4Executor::SlotStateSnapshot> snap,
+                             bool persist_disk = true) {
+        if (!prefix_cache_ || !snap || snap->seq_len < prefix_min_tokens_) return;
+        for (auto it = prefix_lru_.begin(); it != prefix_lru_.end(); ++it) {
+            if ((*it)->seq_len == snap->seq_len && (*it)->token_ids == snap->token_ids) {
+                prefix_cache_bytes_ -= (*it)->total_bytes();
+                prefix_lru_.erase(it);
+                break;
+            }
+        }
+        const size_t sb = snap->total_bytes();
+        while (!prefix_lru_.empty() && prefix_cache_bytes_ + sb > prefix_cache_max_bytes_) {
+            prefix_cache_bytes_ -= prefix_lru_.front()->total_bytes();
+            prefix_lru_.pop_front();
+        }
+        if (sb <= prefix_cache_max_bytes_) {
+            prefix_lru_.push_back(snap);
+            prefix_cache_bytes_ += sb;
+        }
+        if (persist_disk) save_snap_to_disk(*snap);
+    }
+
     void admit_pending() {
         for (;;) {
             std::shared_ptr<Req> r;
@@ -670,6 +879,49 @@ struct Scheduler::Impl {
             if (!r->embed_override_positions.empty()) {
                 ex.set_slot_embed_overrides(slot, r->embed_override_positions,
                                             r->embed_override_data);
+            } else if (prefix_cache_) {
+                auto snap = lookup_prefix_cache(r->prompt_ids);
+                if (snap) {
+                    const auto tr0 = std::chrono::steady_clock::now();
+                    if (ex.restore_slot_snapshot(slot, *snap)) {
+                        const double rms = ms_since(tr0);
+                        if (snap->seq_len == r->prompt_len && !snap->last_logits.empty()) {
+                            r->prefill_done = r->prompt_len;
+                            r->exact_hit_snap = snap;
+                            if (status_log_) {
+                                char pb[200];
+                                std::snprintf(pb, sizeof(pb),
+                                              "sched: prefix_hit_exact req=%llu slot=%d matched=%d/%d restore=%.1fms (%.1fMB)",
+                                              (unsigned long long)r->id, slot, snap->seq_len, r->prompt_len,
+                                              rms, snap->total_bytes() / (1024.0 * 1024.0));
+                                LOG_INFO(pb);
+                            }
+                        } else if (snap->seq_len < r->prompt_len) {
+                            r->prefill_done = snap->seq_len;
+                            if (r->spec_eligible) {
+                                if (snap->has_mtp && !snap->spec_anchor.empty()) {
+                                    const int min_base = std::max(r->prompt_multi_base, snap->seq_len - 1);
+                                    r->prompt_multi_base = min_base;
+                                    r->prompt_multi.clear();
+                                    if (min_base == snap->seq_len - 1) {
+                                        r->prompt_multi.assign(snap->spec_anchor.begin(), snap->spec_anchor.end());
+                                    }
+                                } else {
+                                    r->prompt_multi_base = std::max(r->prompt_multi_base, snap->seq_len);
+                                    r->prompt_multi.clear();
+                                }
+                            }
+                            if (status_log_) {
+                                char pb[200];
+                                std::snprintf(pb, sizeof(pb),
+                                              "sched: prefix_hit_partial req=%llu slot=%d matched=%d/%d restore=%.1fms (%.1fMB)",
+                                              (unsigned long long)r->id, slot, snap->seq_len, r->prompt_len,
+                                              rms, snap->total_bytes() / (1024.0 * 1024.0));
+                                LOG_INFO(pb);
+                            }
+                        }
+                    }
+                }
             }
             if (status_log_) {
                 char buf[256];
@@ -800,6 +1052,37 @@ struct Scheduler::Impl {
         for (auto& rp : active) {
             Req& r = *rp;
             if (r.finished || r.prefill_finished) continue;
+            if (r.exact_hit_snap) {
+                auto snap = r.exact_hit_snap;
+                r.exact_hit_snap.reset();
+                std::vector<float> lg = snap->last_logits;
+                r.prefill_finished = true;
+                if (status_log_) {
+                    double ms = ms_since(r.t_admit), tps = ms > 0 ? r.prompt_len * 1e3 / ms : 0;
+                    char b[200];
+                    std::snprintf(b, 200, "sched: prefill done (cached) req=%llu slot=%d toks=%d %.1fms (eff %.1f tok/s)",
+                                  (unsigned long long)r.id, r.slot, r.prompt_len, ms, tps);
+                    LOG_INFO(b);
+                }
+                const int tok_id = sample_token(r, std::move(lg));
+                const bool done = handle_token(r, tok_id);
+                if (!done) {
+                    if (r.spec_eligible && !snap->spec_anchor.empty()) {
+                        r.spec_active = true;
+                        r.spec_warmed = snap->has_mtp;
+                        r.spec_pos = r.prompt_len;
+                        r.spec_first_token = tok_id;
+                        r.spec_anchor = snap->spec_anchor;
+                        release_prompt_multi(r);
+                    } else {
+                        r.feed_token = tok_id;
+                        r.feed_pos = r.prompt_len;
+                    }
+                } else {
+                    release_prompt_multi(r);
+                }
+                continue;
+            }
             waiting.push_back(&r);
         }
         if (waiting.empty()) return;
@@ -840,6 +1123,10 @@ struct Scheduler::Impl {
             release_prompt_multi(r);
             return;
         }
+        if (prefix_cache_ && r.prompt_len >= prefix_min_tokens_ && r.embed_override_positions.empty()) {
+            r.cached_last_logits = last_logits;
+            r.need_prefix_save = true;
+        }
         const int tok_id = sample_token(r, std::move(last_logits));
         const bool done = handle_token(r, tok_id);
         if (done) {
@@ -870,6 +1157,16 @@ struct Scheduler::Impl {
         } else {
             r.feed_token = tok_id;
             r.feed_pos = r.prompt_len;
+            if (r.need_prefix_save && !r.finished) {
+                r.need_prefix_save = false;
+                auto snap = std::make_shared<models::DeviceQwen4Executor::SlotStateSnapshot>();
+                if (ex.save_slot_snapshot(r.slot, *snap, /*include_mtp=*/false)) {
+                    snap->last_logits = std::move(r.cached_last_logits);
+                    insert_prefix_cache(snap, true);
+                }
+                r.cached_last_logits.clear();
+                r.cached_last_logits.shrink_to_fit();
+            }
         }
     }
 
@@ -885,7 +1182,7 @@ struct Scheduler::Impl {
             }
             if (r->prompt_len - r->prefill_done <= 0) continue;
             grp.push_back(r);
-            if (static_cast<int>(grp.size()) >= std::min(8, nslots)) break;
+            if (static_cast<int>(grp.size()) >= std::min(16, nslots)) break;
         }
         if (grp.empty()) return;
         if (grp.size() == 1) {
@@ -1073,7 +1370,15 @@ struct Scheduler::Impl {
                      std::to_string(r.prefill_done) + "/" + std::to_string(r.prompt_len) +
                      " ms=" + std::to_string(static_cast<long long>(fwd_ms)));
         }
-        if (!prefill_done) return;
+        if (!prefill_done) {
+            if (prefix_cache_ && r.prefill_done >= 2048 && r.embed_override_positions.empty()) {
+                auto snap = std::make_shared<models::DeviceQwen4Executor::SlotStateSnapshot>();
+                if (ex.save_slot_snapshot(r.slot, *snap, /*include_mtp=*/false)) {
+                    insert_prefix_cache(snap, /*persist_disk=*/false);
+                }
+            }
+            return;
+        }
         finish_prefill_req(r, std::move(rows[0]));
     }
 
@@ -1149,6 +1454,17 @@ struct Scheduler::Impl {
         for (Req* r : ready) {
             r->spec_warmed = true;
             release_prompt_multi(*r);
+            if (r->need_prefix_save && !r->finished) {
+                r->need_prefix_save = false;
+                auto snap = std::make_shared<models::DeviceQwen4Executor::SlotStateSnapshot>();
+                if (ex.save_slot_snapshot(r->slot, *snap, /*include_mtp=*/true)) {
+                    snap->last_logits = std::move(r->cached_last_logits);
+                    snap->spec_anchor = r->spec_anchor;
+                    insert_prefix_cache(snap, true);
+                }
+                r->cached_last_logits.clear();
+                r->cached_last_logits.shrink_to_fit();
+            }
         }
         if (status_log_ || trace) {
             char wb[192];
@@ -1561,8 +1877,8 @@ struct Scheduler::Impl {
 
         // Per-wave fast-path predicate: every real slot's Sampler is a pure
         // argmax (temperature <= 0 && repeat_penalty == 1).
-        bool use_argmax = true;
-        for (int g = 0; g < G_real; ++g) {
+        bool use_argmax = (spec_lossy_g_ <= 0.0f);
+        for (int g = 0; g < G_real && use_argmax; ++g) {
             if (!simple_greedy(*wr[static_cast<size_t>(g)])) {
                 use_argmax = false;
                 break;
@@ -1577,14 +1893,16 @@ struct Scheduler::Impl {
             wave_corr_.push_back(-1);
         }
 
-        // Phase 10/11A: pick smallest supported verify-G bucket (2, 4, or 8) >= G_real.
+        // Phase 10/11A/Round2: pick smallest supported verify-G bucket (2, 4, 8, or 16) >= G_real.
         int G_target = 4;
         if (G_real <= 2 && pair_g2_) {
             G_target = 2;
         } else if (G_real <= 4) {
             G_target = 4;
-        } else {
+        } else if (G_real <= 8) {
             G_target = 8;
+        } else {
+            G_target = 16;
         }
         std::vector<int>& dslots = wave_dslots_;
         dslots.clear();
@@ -1655,11 +1973,20 @@ struct Scheduler::Impl {
                     wave_logits_.data() + static_cast<size_t>(steps * g) * V;
                 hist_buf_.assign(r.generated.begin(), r.generated.end());
                 for (int k = 0; k < steps; ++k) {
-                    const int tok = sample_row(r, row0 + static_cast<size_t>(k) * V, hist_buf_);
+                    const float* rpk = row0 + static_cast<size_t>(k) * V;
+                    const int tok = sample_row(r, rpk, hist_buf_);
                     correction = tok;
-                    if (k < steps - 1 && tok == r.spec_drafts[k]) {
+                    bool accept_k = (k < steps - 1 && tok == r.spec_drafts[k]);
+                    if (!accept_k && k < steps - 1 && spec_lossy_g_ > 0.0f && simple_greedy(r)) {
+                        const int d = r.spec_drafts[k];
+                        if (d >= 0 && static_cast<size_t>(d) < V &&
+                            (rpk[static_cast<size_t>(tok)] - rpk[static_cast<size_t>(d)]) <= spec_lossy_g_) {
+                            accept_k = true;
+                        }
+                    }
+                    if (accept_k) {
                         acc = k + 1;
-                        hist_buf_.push_back(tok);
+                        hist_buf_.push_back(r.spec_drafts[k]);
                     } else {
                         break;
                     }
@@ -1772,19 +2099,50 @@ struct Scheduler::Impl {
         ids.push_back(r.spec_first_token);
         for (int k = 0; k < K; ++k) ids.push_back(drafts[k]);
         const auto tv0 = std::chrono::steady_clock::now();
-        ex.verify_t2_slot0_argmax(ids, old_pos, &fast_vmulti_, fast_verify_argmax_);
-        const double verify_ms = ms_since(tv0);
-        if (static_cast<int>(fast_verify_argmax_.size()) != T ||
-            fast_vmulti_.size() < static_cast<size_t>(T) * W) {
-            throw std::runtime_error("scheduler: fast verify argmax output size mismatch");
-        }
-
         int accepted = 0;
-        while (accepted < K &&
-               fast_verify_argmax_[static_cast<size_t>(accepted)] == drafts[accepted]) {
-            ++accepted;
+        int correction = 0;
+        if (spec_lossy_g_ > 0.0f) {
+            std::vector<float> vlg =
+                ex.forward_ex(ids, old_pos, /*all_logits=*/true, &fast_vmulti_,
+                              /*record_checkpoints=*/true);
+            const size_t V = static_cast<size_t>(vocab_);
+            std::vector<int> top_ids(static_cast<size_t>(T), 0);
+            std::vector<float> top_vals(static_cast<size_t>(T), -1e30f);
+            for (int row = 0; row < T; ++row) {
+                const float* rp = vlg.data() + static_cast<size_t>(row) * V;
+                int bi = 0;
+                float bv = rp[0];
+                for (size_t vi = 1; vi < V; ++vi) {
+                    if (rp[vi] > bv) { bv = rp[vi]; bi = static_cast<int>(vi); }
+                }
+                top_ids[static_cast<size_t>(row)] = bi;
+                top_vals[static_cast<size_t>(row)] = bv;
+            }
+            while (accepted < K) {
+                const int d = drafts[accepted];
+                const float* rp = vlg.data() + static_cast<size_t>(accepted) * V;
+                if (d == top_ids[static_cast<size_t>(accepted)] ||
+                    (d >= 0 && static_cast<size_t>(d) < V &&
+                     (top_vals[static_cast<size_t>(accepted)] - rp[static_cast<size_t>(d)]) <= spec_lossy_g_)) {
+                    ++accepted;
+                } else {
+                    break;
+                }
+            }
+            correction = top_ids[static_cast<size_t>(accepted)];
+        } else {
+            ex.verify_t2_slot0_argmax(ids, old_pos, &fast_vmulti_, fast_verify_argmax_);
+            if (static_cast<int>(fast_verify_argmax_.size()) != T ||
+                fast_vmulti_.size() < static_cast<size_t>(T) * W) {
+                throw std::runtime_error("scheduler: fast verify argmax output size mismatch");
+            }
+            while (accepted < K &&
+                   fast_verify_argmax_[static_cast<size_t>(accepted)] == drafts[accepted]) {
+                ++accepted;
+            }
+            correction = fast_verify_argmax_[static_cast<size_t>(accepted)];
         }
-        const int correction = fast_verify_argmax_[static_cast<size_t>(accepted)];
+        const double verify_ms = ms_since(tv0);
         bool stop = false;
         for (int k = 0; k < accepted && !stop; ++k) {
             stop = spec_commit_token(r, drafts[k]);

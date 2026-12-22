@@ -169,8 +169,8 @@ struct DeviceQwen4Options {
 
 class DeviceQwen4Executor {
 public:
-    // Maximum supported slot count (Options::slots is clamped/validated 1..8).
-    static constexpr int kMaxSlots = 8;
+    // Maximum supported slot count (Options::slots is clamped/validated 1..16).
+    static constexpr int kMaxSlots = 16;
     // Per-stage timing snapshot (milliseconds). Only populated when
     // PROTO_DEVICE_PROFILE=1; otherwise zero. Device stages include a stream
     // synchronize so they measure actual execution time.
@@ -437,6 +437,45 @@ public:
     void set_slot_embed_overrides(int slot, const std::vector<int>& positions,
                                   const std::vector<float>& embeds_flat);
     void clear_slot_embed_overrides(int slot);
+
+    // --- prefix cache / session hydration (lossless state snapshot) --------
+    struct SlotStateSnapshot {
+        int seq_len = 0;
+        bool kv_i8 = false;
+        bool has_mtp = false;
+        std::string fingerprint;
+        std::vector<int> token_ids;
+        struct RankBlob {
+            std::vector<uint8_t> gconv;
+            std::vector<uint8_t> gdn;
+            std::vector<uint8_t> ple_hist;
+            std::vector<uint8_t> kv_k;
+            std::vector<uint8_t> kv_v;
+            std::vector<uint8_t> kv_ks;
+            std::vector<uint8_t> kv_vs;
+            std::vector<uint8_t> mtp_kv_k;
+            std::vector<uint8_t> mtp_kv_v;
+            std::vector<uint8_t> mtp_kv_ks;
+            std::vector<uint8_t> mtp_kv_vs;
+        };
+        std::vector<RankBlob> ranks;
+        std::vector<float> last_logits;
+        std::vector<float> spec_anchor;
+        size_t total_bytes() const {
+            size_t b = token_ids.size() * sizeof(int) +
+                       last_logits.size() * sizeof(float) +
+                       spec_anchor.size() * sizeof(float);
+            for (const auto& r : ranks) {
+                b += r.gconv.size() + r.gdn.size() + r.ple_hist.size() +
+                     r.kv_k.size() + r.kv_v.size() + r.kv_ks.size() + r.kv_vs.size() +
+                     r.mtp_kv_k.size() + r.mtp_kv_v.size() + r.mtp_kv_ks.size() + r.mtp_kv_vs.size();
+            }
+            return b;
+        }
+    };
+    std::string state_fingerprint() const;
+    bool save_slot_snapshot(int slot, SlotStateSnapshot& out, bool include_mtp = false);
+    bool restore_slot_snapshot(int slot, const SlotStateSnapshot& snap);
 
     // --- diagnostics -------------------------------------------------------
     const StageProfile& last_profile() const;

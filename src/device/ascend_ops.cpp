@@ -180,6 +180,70 @@ void pack_w4_cube_from_nk_f32(const float* w_nk, int8_t* dst_codes,
     constexpr int GSIZE = 128;
     const int n16 = N / 16;
     const int G = K / GSIZE;
+    static const bool kPerChan = []() {
+        const char* e = std::getenv("PROTO_MOE_W4_PERCHAN");
+        return e && e[0] == '1';
+    }();
+
+    if (kPerChan) {
+        // Per-channel symmetric W4 (offset=0), same scale across all K groups.
+        std::vector<uint16_t> ch_sbits(static_cast<size_t>(N));
+        std::vector<uint16_t> ch_obits(static_cast<size_t>(N));
+        std::vector<float> ch_seff(static_cast<size_t>(N));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (int n = 0; n < N; ++n) {
+            const float* row_full = w_nk + static_cast<size_t>(n) * K;
+            float amax = 0.0f;
+            for (int i = 0; i < K; ++i) {
+                const float v = std::fabs(row_full[i]);
+                if (v > amax) amax = v;
+            }
+            const uint16_t s_bits = f32_to_f16_bits(amax < 1e-8f ? 1.0f : amax / 7.0f);
+            const uint16_t o_bits = f32_to_f16_bits(0.0f);
+            ch_sbits[static_cast<size_t>(n)] = s_bits;
+            ch_obits[static_cast<size_t>(n)] = o_bits;
+            ch_seff[static_cast<size_t>(n)] = std::max(f16_bits_to_f32(s_bits), 1e-7f);
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) collapse(2)
+#endif
+        for (int nb = 0; nb < n16; ++nb) {
+            for (int g = 0; g < G; ++g) {
+                const int n0 = nb * 16;
+                const int k0 = g * GSIZE;
+                const size_t meta_base = (static_cast<size_t>(nb) * G + g) * 16;
+                int8_t* code_tile = dst_codes + (static_cast<size_t>(nb) * G + g) * (2 * 16 * 32);
+                for (int rn = 0; rn < 16; ++rn) {
+                    const int n = n0 + rn;
+                    const uint16_t s_bits = ch_sbits[static_cast<size_t>(n)];
+                    const uint16_t o_bits = ch_obits[static_cast<size_t>(n)];
+                    const float s_eff = ch_seff[static_cast<size_t>(n)];
+                    const float inv_s = 1.0f / s_eff;
+                    const float* row = w_nk + static_cast<size_t>(n) * K + k0;
+                    int sum_q = 0;
+                    for (int sub = 0; sub < 2; ++sub) {
+                        int8_t* dst32 = code_tile + (sub * 16 + rn) * 32;
+                        const float* src64 = row + sub * 64;
+                        for (int b = 0; b < 32; ++b) {
+                            int q0 = static_cast<int>(std::lrintf(src64[2 * b] * inv_s));
+                            int q1 = static_cast<int>(std::lrintf(src64[2 * b + 1] * inv_s));
+                            q0 = std::max(-8, std::min(7, q0));
+                            q1 = std::max(-8, std::min(7, q1));
+                            sum_q += q0 + q1;
+                            const uint8_t packed = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+                            dst32[b] = static_cast<int8_t>(packed);
+                        }
+                    }
+                    dst_scale[meta_base + rn] = s_bits;
+                    dst_offset[meta_base + rn] = o_bits;
+                    dst_wsum[meta_base + rn] = f32_to_f16_bits(static_cast<float>(sum_q));
+                }
+            }
+        }
+        return;
+    }
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) collapse(2)

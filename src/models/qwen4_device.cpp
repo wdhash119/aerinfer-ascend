@@ -104,6 +104,138 @@ inline double now_ms() {
 }
 inline uint16_t f2h(float v) { return f32_to_f16_bits(v); }
 inline float h2f(uint16_t h) { return f16_bits_to_f32(h); }
+
+struct HcNormArgs { void* stack; void* norm; void* xn; int64_t Tb; float eps; float pad; };
+struct HcLoInjArgs { void* down; void* lo_b; void* inj; int64_t Tb; int64_t Npad; int64_t Rr; int64_t has_inject; };
+struct HcGateArgs { void* gate_raw; void* xn; void* mixed_out; int64_t Tb; };
+struct HcWriteArgs { void* stack_in; void* y; void* inj; void* stack_out; int64_t Tb; };
+
+inline bool launch_hc_norm(aclrtFuncHandle fn, aclrtStream st, void* stack, void* norm, void* xn,
+                           int64_t Tb, float eps) {
+  HcNormArgs a{stack, norm, xn, Tb, eps, 0.0f};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_hc_lo_inj(aclrtFuncHandle fn, aclrtStream st, void* down, void* lo_b, void* inj,
+                             int64_t Tb, int64_t Npad, int64_t Rr, int64_t has_inject) {
+  HcLoInjArgs a{down, lo_b, inj, Tb, Npad, Rr, has_inject};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_hc_gate(aclrtFuncHandle fn, aclrtStream st, void* gate_raw, void* xn,
+                           void* mixed_out, int64_t Tb) {
+  HcGateArgs a{gate_raw, xn, mixed_out, Tb};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_hc_write(aclrtFuncHandle fn, aclrtStream st, void* stack_in, void* y, void* inj,
+                            void* stack_out, int64_t Tb) {
+  HcWriteArgs a{stack_in, y, inj, stack_out, Tb};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+struct GdnConvPfArgs { void* x; void* w; void* state; void* out; int64_t steps; int64_t slot; int64_t x_stride; };
+struct GdnConvAltArgs { void* x; void* w; void* state; void* slots; void* out; void* alt; int64_t G; int64_t steps; int64_t x_stride; int64_t max_slots; };
+struct GdnSplitArgs { void* conv_out; void* q; void* k; void* v; int64_t R; };
+struct GdnGateArgs { void* ba; void* dt_bias; void* ssm_a; void* gate_d; void* gate_beta; int64_t R; };
+struct GdnOutNormArgs { void* o; void* ssm_norm; void* qkvz; void* out; int64_t R; int64_t Nqkv; int64_t z_off; float eps; float pad; };
+
+inline bool launch_gdn_conv1d_prefill(aclrtFuncHandle fn, aclrtStream st, void* x, void* w,
+                                      void* state, void* out, int64_t steps, int64_t slot,
+                                      int64_t x_stride) {
+  GdnConvPfArgs a{x, w, state, out, steps, slot, x_stride};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_gdn_conv1d_alt(aclrtFuncHandle fn, aclrtStream st, void* x, void* w,
+                                  void* state, void* slots, void* out, void* alt,
+                                  int64_t G, int64_t steps, int64_t x_stride, int64_t max_slots) {
+  GdnConvAltArgs a{x, w, state, slots, out, alt, G, steps, x_stride, max_slots};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_gdn_split_l2norm(aclrtFuncHandle fn, aclrtStream st, void* conv_out,
+                                    void* q, void* k, void* v, int64_t R) {
+  GdnSplitArgs a{conv_out, q, k, v, R};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_gdn_gate_ba(aclrtFuncHandle fn, aclrtStream st, void* ba, void* dt_bias,
+                               void* ssm_a, void* gate_d, void* gate_beta, int64_t R) {
+  GdnGateArgs a{ba, dt_bias, ssm_a, gate_d, gate_beta, R};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_gdn_out_norm_z(aclrtFuncHandle fn, aclrtStream st, void* o, void* ssm_norm,
+                                  void* qkvz, void* out, int64_t R, int64_t Nqkv,
+                                  int64_t z_off, float eps) {
+  GdnOutNormArgs a{o, ssm_norm, qkvz, out, R, Nqkv, z_off, eps, 0.0f};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+struct QsaQknArgs { void* qkv; void* qn; void* kn; void* cs; void* qr; void* kr; void* vo; int64_t R; float eps; float pad; };
+struct QsaGateArgs { void* attn; void* qkv; void* out; int64_t R; };
+struct MoeShSwiArgs { void* sgu; void* out; int64_t Tb; };
+struct MoeCbArgs { void* dn; void* w; void* sd; void* sg; void* out; int64_t Tb; };
+struct MoeCbIdxArgs { void* dn; void* ip; void* w; void* sd; void* sg; void* out; int64_t Tb; int64_t R_tot; };
+struct QsaKvGatherArgs {
+  void* k; void* ks; void* v; void* vs; void* slots;
+  void* ok; void* ov; void* oks; void* ovs;
+  int64_t G; int64_t Sm; int64_t max_seq; int64_t nslots; int64_t dequant;
+};
+struct GdnAltSnapArgs { void* state; void* slots; void* alt; int64_t G; int64_t max_slots; };
+
+inline bool launch_qsa_qknorm_rope(aclrtFuncHandle fn, aclrtStream st, void* qkv, void* qn,
+                                   void* kn, void* cs, void* qr, void* kr, void* vo,
+                                   int64_t R, float eps) {
+  QsaQknArgs a{qkv, qn, kn, cs, qr, kr, vo, R, eps, 0.0f};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_qsa_gate_mul(aclrtFuncHandle fn, aclrtStream st, void* attn, void* qkv,
+                                void* out, int64_t R) {
+  QsaGateArgs a{attn, qkv, out, R};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_moe_shared_swiglu(aclrtFuncHandle fn, aclrtStream st, void* sgu, void* out,
+                                     int64_t Tb) {
+  MoeShSwiArgs a{sgu, out, Tb};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_moe_weighted_combine(aclrtFuncHandle fn, aclrtStream st, void* dn, void* w,
+                                        void* sd, void* sg, void* out, int64_t Tb) {
+  MoeCbArgs a{dn, w, sd, sg, out, Tb};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_moe_weighted_combine_indexed(aclrtFuncHandle fn, aclrtStream st, void* dn,
+                                                void* ip, void* w, void* sd, void* sg, void* out,
+                                                int64_t Tb, int64_t R_tot) {
+  MoeCbIdxArgs a{dn, ip, w, sd, sg, out, Tb, R_tot};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_qsa_kv_gather_i8(aclrtFuncHandle fn, aclrtStream st,
+                                    void* k, void* ks, void* v, void* vs, void* slots,
+                                    void* ok, void* ov, void* oks, void* ovs,
+                                    int64_t G, int64_t Sm, int64_t max_seq, int64_t nslots,
+                                    int64_t dequant) {
+  QsaKvGatherArgs a{k, ks, v, vs, slots, ok, ov, oks, ovs, G, Sm, max_seq, nslots, dequant};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool launch_gdn_alt_snap(aclrtFuncHandle fn, aclrtStream st, void* state, void* slots,
+                                void* alt, int64_t G, int64_t max_slots) {
+  GdnAltSnapArgs a{state, slots, alt, G, max_slots};
+  ++g_op_launches;
+  return aclrtLaunchKernelWithHostArgs(fn, 8, st, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+inline bool qm_fused_env_enabled() {
+  const char* e = std::getenv("PROTO_QM_FUSED");
+  return !(e && e[0] == '0');
+}
 inline uint8_t* off16(void* p, int64_t elems) {
     return static_cast<uint8_t*>(p) + static_cast<size_t>(elems) * 2u;
 }
@@ -120,7 +252,7 @@ inline float silu_f(float x) { return x / (1.0f + std::exp(-x)); }
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 // Maximum speculative verify batch recorded per-token state checkpoints.
-constexpr int kMaxCkpt = 7;
+constexpr int kMaxCkpt = 8;
 // Phase 5B: batched multi-token body rows (T=2 graph bucket).
 constexpr int kBatchT = 2;
 // Phase 6/7: maximum batch rows (slots <= 8; Phase 7 generic row batches up
@@ -128,8 +260,8 @@ constexpr int kBatchT = 2;
 constexpr int kMaxBatch = 2048;
 // Phase 7/11A: per-group rollback alt state (up to 8 groups x 2 snapshots for
 // K=2 / steps=3 multi-slot verify).
-constexpr int kAltGroups = 8;
-constexpr int kAltMaxSnaps = 2 * kAltGroups;
+constexpr int kAltGroups = 16;
+constexpr int kAltMaxSnaps = 32;
 
 // Row source descriptor for load-time packing: row `row` of tensor `t` (all
 // zeros when t == nullptr); optional col_map selects K columns of the row.
@@ -403,6 +535,7 @@ struct RankState {
     DevMem gdn_seq2_i32; // int32 {2} (Phase 5B batched GDN)
     DevMem gdn_sidx2_i32; // int32 {0, 0}
     DevMem rope_mat;     // fp16 [kMaxBatch, hd_q, hd_q]
+    DevMem rope_cs;      // fp16 [kMaxBatch, 64] compact cos/sin
     DevMem embed_stage;  // fixed staging fp16 [kMaxBatch, W] (H2D refreshed per step)
     DevMem attn_mask_dev; // fixed staging fp32 [min(kMaxBatch,64), G_q, max_seq]
     DevMem attn_mask_tail_dev; // lazy 2nd tile slot for >16K prefill (avoids 22x thrash)
@@ -414,6 +547,32 @@ struct RankState {
     aclrtBinHandle tail_mask_bin = nullptr;
     aclrtFuncHandle tail_mask_fn = nullptr;
     bool tail_mask_tried = false;
+    aclrtBinHandle hc_fused_bin = nullptr;
+    aclrtFuncHandle hc_norm_fn = nullptr;
+    aclrtFuncHandle hc_lo_fn = nullptr;
+    aclrtFuncHandle hc_gate_fn = nullptr;
+    aclrtFuncHandle hc_write_fn = nullptr;
+    bool hc_fused_tried = false;
+    bool hc_fused_ok = false;
+    aclrtBinHandle gdn_fused_bin = nullptr;
+    aclrtFuncHandle gdn_conv_pf_fn = nullptr;
+    aclrtFuncHandle gdn_conv_alt_fn = nullptr;
+    aclrtFuncHandle gdn_split_fn = nullptr;
+    aclrtFuncHandle gdn_gate_fn = nullptr;
+    aclrtFuncHandle gdn_out_fn = nullptr;
+    aclrtFuncHandle gdn_out_tr_fn = nullptr;
+    aclrtFuncHandle gdn_snap_fn = nullptr;
+    bool gdn_fused_tried = false;
+    bool gdn_fused_ok = false;
+    aclrtBinHandle qm_fused_bin = nullptr;
+    aclrtFuncHandle qsa_qkn_fn = nullptr;
+    aclrtFuncHandle qsa_gate_fn = nullptr;
+    aclrtFuncHandle moe_shswi_fn = nullptr;
+    aclrtFuncHandle moe_cb_fn = nullptr;
+    aclrtFuncHandle moe_cb_idx_fn = nullptr;
+    aclrtFuncHandle qsa_kv_fn = nullptr;
+    bool qm_fused_tried = false;
+    bool qm_fused_ok = false;
     DevMem kv_idx_i32;    // fixed staging int32 [kMaxBatch, nkv_l, 3] {head, slot, pos}
     DevMem gconv_idx_slot_i32;  // staged int32 [kMaxBatch] slot per row (conv cache idx)
     DevMem gdn_sidx_slot_i32;   // staged int32 [kMaxBatch] slot per row (GDN state idx)
@@ -477,7 +636,7 @@ struct RankState {
     DevMem gdn_wy_tq, gdn_wy_tk, gdn_wy_tv, gdn_wy_tg, gdn_wy_tb;
     bool gdn_wy_tail_ready = false;
     int gdn_wy_cap_t = 0;
-    int wy_slots[8] = {0,0,0,0,0,0,0,0};
+    int wy_slots[16] = {0};
     DevMem gate_a_f32, gate_b_f32, gate_c_f32, gate_d_f32, gate_beta_f16;
     DevMem y_send, y_recv;
     DevMem qkv_out, q_norm_b, q_rope_b, k_norm_b, k_rope_b;
@@ -676,6 +835,7 @@ struct DeviceQwen4Executor::Impl {
     // shared host staging (written on main thread before run_all)
     std::vector<uint16_t> embed_host;    // [W]
     std::vector<uint16_t> rope_host;     // [kMaxBatch, hd_q * hd_q]
+    std::vector<uint16_t> rope_cs_host;  // [kMaxBatch, 64]
     std::vector<uint16_t> rope_cos_tbl;  // Phase 9B: [max_seq * (rope_dim/2)] fp16 cos
     std::vector<uint16_t> rope_sin_tbl;  // Phase 9B: [max_seq * (rope_dim/2)] fp16 sin
     std::vector<uint16_t> rope_nsin_tbl; // Phase 9B: [max_seq * (rope_dim/2)] fp16 -sin
@@ -1065,6 +1225,7 @@ struct DeviceQwen4Executor::Impl {
         rope_host.assign(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(hd_q) *
                              static_cast<size_t>(hd_q),
                          0);
+        rope_cs_host.assign(static_cast<size_t>(kMaxBatch) * 64u, 0);
         // Phase 9B: pre-populate constant identity tail (n >= rope_dim) once for
         // all kMaxBatch slots and precompute fp16 cos/sin tables for [0..max_seq).
         {
@@ -1242,6 +1403,9 @@ struct DeviceQwen4Executor::Impl {
                     void* x, void* out, int64_t M = 1);
     bool rmsnorm_run(RankState& rs, aclrtStream st, DevWorkspace& ws, void* x, void* gamma,
                      void* out, int64_t rows, int64_t dim, double eps);
+    bool ensure_hc_fused(RankState& rs);
+    bool ensure_gdn_fused(RankState& rs);
+    bool ensure_qm_fused(RankState& rs);
     bool hc_read(RankState& rs, aclrtStream st, DevWorkspace& ws, const HcDevW& hc,
                  bool has_inject, void* stack_ptr, void* mixed_out, void* inject_out);
     bool hc_write(RankState& rs, aclrtStream st, DevWorkspace& ws, void* stack_ptr,
@@ -1323,6 +1487,7 @@ struct DeviceQwen4Executor::Impl {
                            std::vector<float>* out_logits, std::vector<float>* multi_out,
                            bool record_checkpoints, std::vector<int>* argmax_out = nullptr);
     void fill_rope_host(int pos, uint16_t* dst);
+    void fill_rope_cs_host(int pos, uint16_t* dst);
     void fill_mask_kv_host(int pos, float* mask_dst, int32_t* kv_dst);
     void fill_embed_host(int token, uint16_t* dst);
     void fill_embed_slot_pos(int slot, int pos, int token, uint16_t* dst);
@@ -1500,6 +1665,7 @@ void DeviceQwen4Executor::Impl::build_rank(int r) {
         throw std::runtime_error("alloc failed");
     A16(rs.rope_mat, static_cast<size_t>(kMaxBatch) * static_cast<size_t>(hd_q) *
                           static_cast<size_t>(hd_q));
+    A16(rs.rope_cs, static_cast<size_t>(kMaxBatch) * 64u);
     {
         int32_t ones[kMaxBatch];
         for (int i = 0; i < kMaxBatch; ++i) ones[i] = 1;
@@ -2440,42 +2606,118 @@ bool DeviceQwen4Executor::Impl::rmsnorm_run(RankState& rs, aclrtStream st, DevWo
     return ok ? true : fail(rs, "rmsnorm");
 }
 
+bool DeviceQwen4Executor::Impl::ensure_hc_fused(RankState& rs) {
+    const char* env = std::getenv("PROTO_HC_FUSED");
+    if (env && env[0] == '0') return false;
+    if (rs.hc_fused_tried) return rs.hc_fused_ok;
+    rs.hc_fused_tried = true;
+    const char* obj = std::getenv("PROTO_HC_FUSED_OBJ");
+    if (!obj || !obj[0]) obj = "/root/llm/build-ascend310p-native/artifacts/hc_fused.o";
+    if (aclrtBinaryLoadFromFile(obj, nullptr, &rs.hc_fused_bin) != ACL_SUCCESS) return false;
+    if (aclrtBinaryGetFunction(rs.hc_fused_bin, "hc_norm_mul_f16", &rs.hc_norm_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.hc_fused_bin, "hc_lo_inj_silu_f16", &rs.hc_lo_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.hc_fused_bin, "hc_gate_mix_reduce_f16", &rs.hc_gate_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.hc_fused_bin, "hc_write_fused_f16", &rs.hc_write_fn) != ACL_SUCCESS) {
+        return false;
+    }
+    rs.hc_fused_ok = true;
+    LOG_INFO(std::string("qwen4_device: hc_fused loaded from ") + obj);
+    return true;
+}
+
+bool DeviceQwen4Executor::Impl::ensure_gdn_fused(RankState& rs) {
+    const char* env = std::getenv("PROTO_GDN_FUSED");
+    if (env && env[0] == '0') return false;
+    if (rs.gdn_fused_tried) return rs.gdn_fused_ok;
+    rs.gdn_fused_tried = true;
+    const char* obj = std::getenv("PROTO_GDN_FUSED_OBJ");
+    if (!obj || !obj[0]) obj = "/root/llm/build-ascend310p-native/artifacts/gdn_fused.o";
+    if (aclrtBinaryLoadFromFile(obj, nullptr, &rs.gdn_fused_bin) != ACL_SUCCESS) return false;
+    if (aclrtBinaryGetFunction(rs.gdn_fused_bin, "gdn_conv1d_prefill_f16", &rs.gdn_conv_pf_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.gdn_fused_bin, "gdn_conv1d_alt_f16", &rs.gdn_conv_alt_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.gdn_fused_bin, "gdn_split_l2norm_f16", &rs.gdn_split_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.gdn_fused_bin, "gdn_gate_ba_f16", &rs.gdn_gate_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.gdn_fused_bin, "gdn_out_norm_z_f16", &rs.gdn_out_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.gdn_fused_bin, "gdn_out_norm_z_transposed_f16", &rs.gdn_out_tr_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.gdn_fused_bin, "gdn_alt_snap_f16", &rs.gdn_snap_fn) != ACL_SUCCESS) {
+        return false;
+    }
+    rs.gdn_fused_ok = true;
+    LOG_INFO(std::string("qwen4_device: gdn_fused loaded from ") + obj);
+    return true;
+}
+
+bool DeviceQwen4Executor::Impl::ensure_qm_fused(RankState& rs) {
+    if (!qm_fused_env_enabled()) return false;
+    if (rs.qm_fused_tried) return rs.qm_fused_ok;
+    rs.qm_fused_tried = true;
+    const char* obj = std::getenv("PROTO_QM_FUSED_OBJ");
+    if (!obj || !obj[0]) obj = "/root/llm/build-ascend310p-native/artifacts/qsa_moe_fused.o";
+    if (aclrtBinaryLoadFromFile(obj, nullptr, &rs.qm_fused_bin) != ACL_SUCCESS) return false;
+    if (aclrtBinaryGetFunction(rs.qm_fused_bin, "qsa_qknorm_rope_f16", &rs.qsa_qkn_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.qm_fused_bin, "qsa_gate_mul_f16", &rs.qsa_gate_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.qm_fused_bin, "moe_shared_swiglu_f16", &rs.moe_shswi_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.qm_fused_bin, "moe_weighted_combine_f16", &rs.moe_cb_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.qm_fused_bin, "moe_weighted_combine_indexed_f16", &rs.moe_cb_idx_fn) != ACL_SUCCESS ||
+        aclrtBinaryGetFunction(rs.qm_fused_bin, "qsa_kv_gather_i8_f16", &rs.qsa_kv_fn) != ACL_SUCCESS) {
+        return false;
+    }
+    rs.qm_fused_ok = true;
+    LOG_INFO(std::string("qwen4_device: qsa_moe_fused loaded from ") + obj);
+    return true;
+}
+
 bool DeviceQwen4Executor::Impl::hc_read(RankState& rs, aclrtStream st, DevWorkspace& ws,
                                         const HcDevW& hc, bool has_inject, void* stack_ptr,
                                         void* mixed_out, void* inject_out) {
     const int Sn = S;
-    if (!rmsnorm_run(rs, st, ws, stack_ptr, rs.ones_h.ptr(), rs.xn_unit.ptr(), Sn, H, rms_eps))
-        return false;
-    if (!op_mul(st, ws, rs.xn_unit.ptr(), hc.norm.ptr(), rs.xn.ptr(), {Sn, H}, {Sn, H},
-                {Sn, H}, ACL_FLOAT16))
-        return fail(rs, "op_mul(hc norm)");
+    const bool fused = ensure_hc_fused(rs);
+    if (fused) {
+        if (!launch_hc_norm(rs.hc_norm_fn, st, stack_ptr, hc.norm.ptr(), rs.xn.ptr(), 1,
+                            static_cast<float>(rms_eps)))
+            return fail(rs, "hc_norm_mul_f16");
+    } else {
+        if (!rmsnorm_run(rs, st, ws, stack_ptr, rs.ones_h.ptr(), rs.xn_unit.ptr(), Sn, H, rms_eps))
+            return false;
+        if (!op_mul(st, ws, rs.xn_unit.ptr(), hc.norm.ptr(), rs.xn.ptr(), {Sn, H}, {Sn, H},
+                    {Sn, H}, ACL_FLOAT16))
+            return fail(rs, "op_mul(hc norm)");
+    }
     if (!matmul_run(rs, st, ws, hc.down_inj, rs.xn.ptr(), rs.hc_down_out.ptr(), 1)) return false;
-    if (!op_muls(st, ws, rs.hc_down_out.ptr(), 1.0f / static_cast<float>(Sn), rs.lo_a.ptr(),
-                 {Rr}, ACL_FLOAT16))
-        return fail(rs, "op_muls(hc lo)");
-    if (!op_silu(st, ws, rs.lo_a.ptr(), rs.lo_b.ptr(), {Rr}, ACL_FLOAT16))
-        return fail(rs, "op_silu(hc lo)");
+    if (fused) {
+        void* inj_dst = inject_out ? inject_out : rs.inject_buf.ptr();
+        if (!launch_hc_lo_inj(rs.hc_lo_fn, st, rs.hc_down_out.ptr(), rs.lo_b.ptr(), inj_dst,
+                              1, static_cast<int64_t>(hc.down_inj.N), Rr,
+                              has_inject ? 1 : 0))
+            return fail(rs, "hc_lo_inj_silu_f16");
+    } else {
+        if (!op_muls(st, ws, rs.hc_down_out.ptr(), 1.0f / static_cast<float>(Sn), rs.lo_a.ptr(),
+                     {Rr}, ACL_FLOAT16))
+            return fail(rs, "op_muls(hc lo)");
+        if (!op_silu(st, ws, rs.lo_a.ptr(), rs.lo_b.ptr(), {Rr}, ACL_FLOAT16))
+            return fail(rs, "op_silu(hc lo)");
+        if (has_inject) {
+            void* inj_src = off16(rs.hc_down_out.ptr(), Rr);
+            if (!op_muls(st, ws, inj_src, 1.0f / static_cast<float>(Sn), rs.inject_buf.ptr(),
+                         {Sn}, ACL_FLOAT16))
+                return fail(rs, "op_muls(hc inject)");
+            if (!op_sigmoid(st, ws, rs.inject_buf.ptr(), rs.lo_a.ptr(), {Sn}, ACL_FLOAT16))
+                return fail(rs, "op_sigmoid(hc inject)");
+            if (!op_muls(st, ws, rs.lo_a.ptr(), 2.0f, inject_out, {Sn}, ACL_FLOAT16))
+                return fail(rs, "op_muls(hc inject2)");
+        }
+    }
     if (!matmul_run(rs, st, ws, hc.up, rs.lo_b.ptr(), rs.hc_gate_raw.ptr(), 1)) return false;
+    if (fused) {
+        if (!launch_hc_gate(rs.hc_gate_fn, st, rs.hc_gate_raw.ptr(), rs.xn.ptr(), mixed_out, 1))
+            return fail(rs, "hc_gate_mix_reduce_f16");
+        return true;
+    }
     if (!op_sigmoid(st, ws, rs.hc_gate_raw.ptr(), rs.hc_gate.ptr(), {Sn, H}, ACL_FLOAT16))
         return fail(rs, "op_sigmoid(hc gate)");
-    if (has_inject) {
-        void* inj_src = off16(rs.hc_down_out.ptr(), Rr);
-        if (!op_muls(st, ws, inj_src, 1.0f / static_cast<float>(Sn), rs.inject_buf.ptr(),
-                     {Sn}, ACL_FLOAT16))
-            return fail(rs, "op_muls(hc inject)");
-        if (!op_sigmoid(st, ws, rs.inject_buf.ptr(), rs.lo_a.ptr(), {Sn}, ACL_FLOAT16))
-            return fail(rs, "op_sigmoid(hc inject)");
-        if (!op_muls(st, ws, rs.lo_a.ptr(), 2.0f, inject_out, {Sn}, ACL_FLOAT16))
-            return fail(rs, "op_muls(hc inject2)");
-    }
     if (!op_mul(st, ws, rs.hc_gate.ptr(), rs.xn.ptr(), rs.hc_prod.ptr(), {Sn, H}, {Sn, H},
                 {Sn, H}, ACL_FLOAT16))
         return fail(rs, "op_mul(hc mix)");
-    // pairwise reduce over the 4 streams (all buffers out-of-place):
-    //   tmp1 = prod[0]+prod[1] -> mixed_out
-    //   tmp2 = prod[2]+prod[3] -> xn (xn is dead after the mix multiply)
-    //   sum  = tmp1+tmp2      -> hc_gate_raw
-    //   mixed_out = sum / 4
     if (!op_add(st, ws, rs.hc_prod.ptr(), off16(rs.hc_prod.ptr(), H), mixed_out, {H},
                 ACL_FLOAT16))
         return fail(rs, "op_add(hc sum01)");
@@ -2492,10 +2734,17 @@ bool DeviceQwen4Executor::Impl::hc_read(RankState& rs, aclrtStream st, DevWorksp
 
 bool DeviceQwen4Executor::Impl::hc_write(RankState& rs, aclrtStream st, DevWorkspace& ws,
                                          void* stack_ptr, void* y_ptr, void* inject_ptr) {
+    const int other = rs.stack_cur ^ 1;
+    if (ensure_hc_fused(rs)) {
+        if (!launch_hc_write(rs.hc_write_fn, st, stack_ptr, y_ptr, inject_ptr,
+                             rs.stack_buf[other].ptr(), 1))
+            return fail(rs, "hc_write_fused_f16");
+        rs.stack_cur = other;
+        return true;
+    }
     if (!op_mul(st, ws, y_ptr, inject_ptr, rs.hc_delta.ptr(), {1, H}, {S, 1}, {S, H},
                 ACL_FLOAT16))
         return fail(rs, "op_mul(hc write)");
-    const int other = rs.stack_cur ^ 1;
     if (!op_add(st, ws, stack_ptr, rs.hc_delta.ptr(), rs.stack_buf[other].ptr(), {S, H},
                 ACL_FLOAT16))
         return fail(rs, "op_add(hc write)");
@@ -2506,17 +2755,23 @@ bool DeviceQwen4Executor::Impl::hc_write(RankState& rs, aclrtStream st, DevWorks
 bool DeviceQwen4Executor::Impl::hc_write_bufs(RankState& rs, aclrtStream st, DevWorkspace& ws,
                                               DevMem* bufs, int& cur, void* y_ptr,
                                               void* inject_ptr) {
+    const int other = cur ^ 1;
+    if (ensure_hc_fused(rs)) {
+        if (!launch_hc_write(rs.hc_write_fn, st, bufs[cur].ptr(), y_ptr, inject_ptr,
+                             bufs[other].ptr(), 1))
+            return fail(rs, "hc_write_fused_f16");
+        cur = other;
+        return true;
+    }
     if (!op_mul(st, ws, y_ptr, inject_ptr, rs.hc_delta.ptr(), {1, H}, {S, 1}, {S, H},
                 ACL_FLOAT16))
         return fail(rs, "op_mul(hc write)");
-    const int other = cur ^ 1;
     if (!op_add(st, ws, bufs[cur].ptr(), rs.hc_delta.ptr(), bufs[other].ptr(), {S, H},
                 ACL_FLOAT16))
         return fail(rs, "op_add(hc write)");
     cur = other;
     return true;
 }
-
 // ------------------------------------------------------------------- GDN
 bool DeviceQwen4Executor::Impl::hc_read_T(RankState& rs, aclrtStream st, DevWorkspace& ws,
                                           const HcDevW& hc, bool has_inject, void* stack_ptr,
@@ -2525,43 +2780,59 @@ bool DeviceQwen4Executor::Impl::hc_read_T(RankState& rs, aclrtStream st, DevWork
     const float inv_s = 1.0f / static_cast<float>(Sn);
     const int Npad = static_cast<int>(hc.down_inj.N);
     const int64_t Tb64 = Tb;
-    if (!rmsnorm_run(rs, st, ws, stack_ptr, rs.ones_h.ptr(), rs.xn_unit.ptr(), Tb * Sn, H,
-                     rms_eps))
-        return false;
-    // Phase 7b: batched [Tb,Sn,H] * [1,Sn,H] broadcast (bit-exact vs per-row).
-    if (!op_mul_v(st, ws, nd_dense(rs.xn_unit.ptr(), {Tb64, Sn, H}),
-                  nd_dense(hc.norm.ptr(), {1, Sn, H}),
-                  nd_dense(rs.xn.ptr(), {Tb64, Sn, H}), ACL_FLOAT16))
-        return fail(rs, "op_mul(hc norm T)");
-    if (!matmul_run(rs, st, ws, hc.down_inj, rs.xn.ptr(), rs.hc_down_out.ptr(), Tb)) return false;
-    // Phase 7b: strided reads of the padded [Tb,Npad] down projection output.
-    if (!op_muls_v(st, ws,
-                   nd_strided(rs.hc_down_out.ptr(), {Tb64, Rr}, {Npad, 1}, {Tb64, Npad}, 0),
-                   inv_s, nd_dense(rs.lo_a.ptr(), {Tb64, Rr}), ACL_FLOAT16))
-        return fail(rs, "op_muls(hc lo T)");
-    if (has_inject) {
-        if (!op_muls_v(st, ws,
-                       nd_strided(rs.hc_down_out.ptr(), {Tb64, Sn}, {Npad, 1},
-                                  {Tb64, Npad}, Rr),
-                       inv_s, nd_dense(rs.inject_buf.ptr(), {Tb64, Sn}), ACL_FLOAT16))
-            return fail(rs, "op_muls(hc inject T)");
-        if (!op_sigmoid_v(st, ws, nd_dense(rs.inject_buf.ptr(), {Tb64, Sn}),
-                          nd_dense(rs.hc_delta.ptr(), {Tb64, Sn}), ACL_FLOAT16))
-            return fail(rs, "op_sigmoid(hc inject T)");
-        if (!op_muls_v(st, ws, nd_dense(rs.hc_delta.ptr(), {Tb64, Sn}), 2.0f,
-                       nd_dense(rs.inject_buf.ptr(), {Tb64, Sn}), ACL_FLOAT16))
-            return fail(rs, "op_muls(hc inject2 T)");
+    const bool fused = ensure_hc_fused(rs);
+    if (fused) {
+        if (!launch_hc_norm(rs.hc_norm_fn, st, stack_ptr, hc.norm.ptr(), rs.xn.ptr(), Tb64,
+                            static_cast<float>(rms_eps)))
+            return fail(rs, "hc_norm_mul_f16");
+    } else {
+        if (!rmsnorm_run(rs, st, ws, stack_ptr, rs.ones_h.ptr(), rs.xn_unit.ptr(), Tb * Sn, H,
+                         rms_eps))
+            return false;
+        if (!op_mul_v(st, ws, nd_dense(rs.xn_unit.ptr(), {Tb64, Sn, H}),
+                      nd_dense(hc.norm.ptr(), {1, Sn, H}),
+                      nd_dense(rs.xn.ptr(), {Tb64, Sn, H}), ACL_FLOAT16))
+            return fail(rs, "op_mul(hc norm T)");
     }
-    if (!op_silu(st, ws, rs.lo_a.ptr(), rs.lo_b.ptr(), {Tb, Rr}, ACL_FLOAT16))
-        return fail(rs, "op_silu(hc lo T)");
+    if (!matmul_run(rs, st, ws, hc.down_inj, rs.xn.ptr(), rs.hc_down_out.ptr(), Tb)) return false;
+    if (fused) {
+        void* inj_dst = inject_out ? inject_out : rs.inject_buf.ptr();
+        if (!launch_hc_lo_inj(rs.hc_lo_fn, st, rs.hc_down_out.ptr(), rs.lo_b.ptr(), inj_dst,
+                              Tb64, Npad, Rr, has_inject ? 1 : 0))
+            return fail(rs, "hc_lo_inj_silu_f16");
+    } else {
+        if (!op_muls_v(st, ws,
+                       nd_strided(rs.hc_down_out.ptr(), {Tb64, Rr}, {Npad, 1}, {Tb64, Npad}, 0),
+                       inv_s, nd_dense(rs.lo_a.ptr(), {Tb64, Rr}), ACL_FLOAT16))
+            return fail(rs, "op_muls(hc lo T)");
+        if (has_inject) {
+            if (!op_muls_v(st, ws,
+                           nd_strided(rs.hc_down_out.ptr(), {Tb64, Sn}, {Npad, 1},
+                                      {Tb64, Npad}, Rr),
+                           inv_s, nd_dense(rs.inject_buf.ptr(), {Tb64, Sn}), ACL_FLOAT16))
+                return fail(rs, "op_muls(hc inject T)");
+            if (!op_sigmoid_v(st, ws, nd_dense(rs.inject_buf.ptr(), {Tb64, Sn}),
+                              nd_dense(rs.hc_delta.ptr(), {Tb64, Sn}), ACL_FLOAT16))
+                return fail(rs, "op_sigmoid(hc inject T)");
+            if (!op_muls_v(st, ws, nd_dense(rs.hc_delta.ptr(), {Tb64, Sn}), 2.0f,
+                           nd_dense(rs.inject_buf.ptr(), {Tb64, Sn}), ACL_FLOAT16))
+                return fail(rs, "op_muls(hc inject2 T)");
+        }
+        if (!op_silu(st, ws, rs.lo_a.ptr(), rs.lo_b.ptr(), {Tb, Rr}, ACL_FLOAT16))
+            return fail(rs, "op_silu(hc lo T)");
+    }
     if (!matmul_run(rs, st, ws, hc.up, rs.lo_b.ptr(), rs.hc_gate_raw.ptr(), Tb)) return false;
+    if (fused) {
+        if (!launch_hc_gate(rs.hc_gate_fn, st, rs.hc_gate_raw.ptr(), rs.xn.ptr(), mixed_out, Tb64))
+            return fail(rs, "hc_gate_mix_reduce_f16");
+        (void)inject_out;
+        return true;
+    }
     if (!op_sigmoid(st, ws, rs.hc_gate_raw.ptr(), rs.hc_gate.ptr(), {Tb, W}, ACL_FLOAT16))
         return fail(rs, "op_sigmoid(hc gate T)");
     if (!op_mul(st, ws, rs.hc_gate.ptr(), rs.xn.ptr(), rs.hc_prod.ptr(), {Tb, W}, {Tb, W},
                 {Tb, W}, ACL_FLOAT16))
         return fail(rs, "op_mul(hc mix T)");
-    // Phase 7b: pairwise stream reduction via strided views of hc_prod
-    // [Tb,4,H] (faster than generic ACLNN ReduceSum along inner dim=1 on 310P3).
     auto pv = [&](int s) {
         return nd_strided(rs.hc_prod.ptr(), {Tb64, H}, {W, 1}, {Tb64, W}, s * H);
     };
@@ -2584,8 +2855,11 @@ bool DeviceQwen4Executor::Impl::hc_write_T(RankState& rs, aclrtStream st, DevWor
                                            void* stack_cur, void* stack_other, void* y_ptr,
                                            void* inject_ptr, int Tb) {
     const int64_t Tb64 = Tb;
-    // Phase 7b: single 3D outer-product broadcast [Tb,1,H] x [Tb,S,1] -> [Tb,S,H]
-    // followed by a single 2D add on the whole stack [Tb,W].
+    if (ensure_hc_fused(rs)) {
+        if (!launch_hc_write(rs.hc_write_fn, st, stack_cur, y_ptr, inject_ptr, stack_other, Tb64))
+            return fail(rs, "hc_write_fused_f16");
+        return true;
+    }
     if (!op_mul_v(st, ws, nd_dense(y_ptr, {Tb64, 1, H}),
                   nd_dense(inject_ptr, {Tb64, S, 1}),
                   nd_dense(rs.hc_delta.ptr(), {Tb64, S, H}), ACL_FLOAT16))
@@ -2596,7 +2870,6 @@ bool DeviceQwen4Executor::Impl::hc_write_T(RankState& rs, aclrtStream st, DevWor
         return fail(rs, "op_add(hc write T)");
     return true;
 }
-
 bool DeviceQwen4Executor::Impl::gdn_forward_T(RankState& rs, int r, int gidx, void* x, int Tb,
                                               aclrtStream st, DevWorkspace& ws) {
     GdnDevW& gw = rs.gdn[static_cast<size_t>(gidx)];
@@ -2610,50 +2883,69 @@ bool DeviceQwen4Executor::Impl::gdn_forward_T(RankState& rs, int r, int gidx, vo
         return !(e && e[0] == '0');
     }();
     const int64_t Tb64 = Tb;
-    // compact the first C_conv_l channels of each token into contiguous [Tb, C]
-    if (kVecTBody && Tb > 1) {
-        if (!op_muls_v(st, ws,
-                       nd_strided(rs.gdn_qkvz_out.ptr(), {Tb64, Cc}, {Nqkv, 1}, {Tb64, Nqkv}, 0),
-                       1.0f, nd_dense(rs.gdn_conv_in.ptr(), {Tb64, Cc}), ACL_FLOAT16))
-            return fail(rs, "gdn conv input compact T vec");
-    } else {
-        for (int t = 0; t < Tb; ++t) {
-            if (!op_muls(st, ws, off16(rs.gdn_qkvz_out.ptr(), static_cast<int64_t>(t) * Nqkv),
-                         1.0f, off16(rs.gdn_conv_in.ptr(), static_cast<int64_t>(t) * Cc),
-                         {Cc}, ACL_FLOAT16))
-                return fail(rs, "gdn conv input compact T");
-        }
-    }
-    // Run conv + recurrent GDN: for verify (2<=Tb<=8) keep per-token conv to
-    // capture alt_gconv rollback snapshots; for eager prefill (Tb>8) run one
-    // multi-token causal_conv1d launch.
-    if (kVecTBody && Tb > 8) {
-        if (!op_causal_conv1d_v310(st, ws, rs.gdn_conv_in.ptr(), gw.conv_w.ptr(), nullptr,
+    const bool fused_gdn = ensure_gdn_fused(rs) && nk_l == 8 && nv_l == 16 && dh == 128 && Cc == 4096;
+    if (fused_gdn && Tb >= 32) {
+        if (!launch_gdn_conv1d_prefill(rs.gdn_conv_pf_fn, st, rs.gdn_qkvz_out.ptr(),
+                                       gw.conv_w.ptr(),
+                                       rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
+                                       rs.gdn_conv_out.ptr(), Tb64, 0, Nqkv))
+            return fail(rs, "gdn_conv1d_prefill_f16 T");
+    } else if (fused_gdn && Tb >= 2 && Tb <= 8) {
+        if (!launch_gdn_conv1d_alt(rs.gdn_conv_alt_fn, st, rs.gdn_qkvz_out.ptr(),
+                                   gw.conv_w.ptr(),
                                    rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
-                                   rs.conv_idx_i32.ptr(), rs.gdn_conv_out.ptr(), 1, Tb, Cc, 4,
-                                   rs.slots, /*state_len=*/4, 1, -1))
-            return fail(rs, "causal_conv1d_v310 T vec");
+                                   rs.conv_idx_i32.ptr(), rs.gdn_conv_out.ptr(),
+                                   rs.alt_gconv[static_cast<size_t>(gidx)].ptr(),
+                                   1, Tb64, Nqkv, rs.slots))
+            return fail(rs, "gdn_conv1d_alt_f16 T");
     } else {
-        for (int t = 0; t < Tb; ++t) {
-            if (!op_causal_conv1d_v310_decode(
-                    st, ws, off16(rs.gdn_conv_in.ptr(), static_cast<int64_t>(t) * Cc),
-                    gw.conv_w.ptr(), nullptr, rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
-                    rs.conv_idx_i32.ptr(),
-                    off16(rs.gdn_conv_out.ptr(), static_cast<int64_t>(t) * Cc), 1, Cc, 4,
-                    rs.slots))
-                return fail(rs, "causal_conv1d_v310 T");
-            if (t < Tb - 1 && Tb >= 2 && Tb <= 8) {
-                // preserve post-token-t conv state for keep=(t+1) rollback
-                if (!op_muls(st, ws, rs.gconv_state[static_cast<size_t>(gidx)].ptr(), 1.0f,
-                             off16(rs.alt_gconv[static_cast<size_t>(gidx)].ptr(),
-                                   static_cast<int64_t>(t) * 4 * Cc),
-                             {4, Cc}, ACL_FLOAT16))
-                    return fail(rs, "alt conv state copy");
+        if (kVecTBody && Tb > 1) {
+            if (!op_muls_v(st, ws,
+                           nd_strided(rs.gdn_qkvz_out.ptr(), {Tb64, Cc}, {Nqkv, 1}, {Tb64, Nqkv}, 0),
+                           1.0f, nd_dense(rs.gdn_conv_in.ptr(), {Tb64, Cc}), ACL_FLOAT16))
+                return fail(rs, "gdn conv input compact T vec");
+        } else {
+            for (int t = 0; t < Tb; ++t) {
+                if (!op_muls(st, ws, off16(rs.gdn_qkvz_out.ptr(), static_cast<int64_t>(t) * Nqkv),
+                             1.0f, off16(rs.gdn_conv_in.ptr(), static_cast<int64_t>(t) * Cc),
+                             {Cc}, ACL_FLOAT16))
+                    return fail(rs, "gdn conv input compact T");
+            }
+        }
+        if (kVecTBody && Tb > 8) {
+            if (!op_causal_conv1d_v310(st, ws, rs.gdn_conv_in.ptr(), gw.conv_w.ptr(), nullptr,
+                                       rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
+                                       rs.conv_idx_i32.ptr(), rs.gdn_conv_out.ptr(), 1, Tb, Cc, 4,
+                                       rs.slots, /*state_len=*/4, 1, -1))
+                return fail(rs, "causal_conv1d_v310 T vec");
+        } else {
+            for (int t = 0; t < Tb; ++t) {
+                if (!op_causal_conv1d_v310_decode(
+                        st, ws, off16(rs.gdn_conv_in.ptr(), static_cast<int64_t>(t) * Cc),
+                        gw.conv_w.ptr(), nullptr, rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
+                        rs.conv_idx_i32.ptr(),
+                        off16(rs.gdn_conv_out.ptr(), static_cast<int64_t>(t) * Cc), 1, Cc, 4,
+                        rs.slots))
+                    return fail(rs, "causal_conv1d_v310 T");
+                if (t < Tb - 1 && Tb >= 2 && Tb <= 8) {
+                    if (!op_muls(st, ws, rs.gconv_state[static_cast<size_t>(gidx)].ptr(), 1.0f,
+                                 off16(rs.alt_gconv[static_cast<size_t>(gidx)].ptr(),
+                                       static_cast<int64_t>(t) * 4 * Cc),
+                                 {4, Cc}, ACL_FLOAT16))
+                        return fail(rs, "alt conv state copy");
+                }
             }
         }
     }
     // compact q/k/v (conv outputs) and z (qkvz projection), l2 norm, and g/beta
-    if (kVecTBody && Tb > 1) {
+    if (fused_gdn) {
+        if (!launch_gdn_split_l2norm(rs.gdn_split_fn, st, rs.gdn_conv_out.ptr(), rs.gdn_l2q.ptr(),
+                                     rs.gdn_l2k.ptr(), rs.gdn_bv.ptr(), Tb64))
+            return fail(rs, "gdn_split_l2norm_f16 T");
+        if (!launch_gdn_gate_ba(rs.gdn_gate_fn, st, rs.gdn_ba_out.ptr(), gw.dt_bias.ptr(),
+                                gw.ssm_a.ptr(), rs.gate_d_f32.ptr(), rs.gate_beta_f16.ptr(), Tb64))
+            return fail(rs, "gdn_gate_ba_f16 T");
+    } else if (kVecTBody && Tb > 1) {
         if (!op_muls_v(st, ws,
                        nd_strided(rs.gdn_conv_out.ptr(), {Tb64, kd_l}, {Cc, 1}, {Tb64, Cc}, 0),
                        1.0f, nd_dense(rs.gdn_bq.ptr(), {Tb64, kd_l}), ACL_FLOAT16) ||
@@ -2809,25 +3101,32 @@ bool DeviceQwen4Executor::Impl::gdn_forward_T(RankState& rs, int r, int gidx, vo
         }
     }
     }
-    if (kVecTBody && Tb > 1) {
-        if (!rmsnorm_run(rs, st, ws, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(), rs.gdn_rn.ptr(),
-                         Tb64 * nv_l, dh, rms_eps))
-            return false;
+    if (fused_gdn) {
+        if (!launch_gdn_out_norm_z(rs.gdn_out_fn, st, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(),
+                                   rs.gdn_qkvz_out.ptr(), rs.gdn_gs.ptr(), Tb64, Nqkv,
+                                   2 * kd_l + vd_l, static_cast<float>(rms_eps)))
+            return fail(rs, "gdn_out_norm_z_f16 T");
     } else {
-        for (int t = 0; t < Tb; ++t) {
-            if (!rmsnorm_run(rs, st, ws,
-                             off16(rs.gdn_o_out.ptr(), static_cast<int64_t>(t) * vd_l),
-                             gw.ssm_norm.ptr(),
-                             off16(rs.gdn_rn.ptr(), static_cast<int64_t>(t) * vd_l), nv_l, dh,
-                             rms_eps))
+        if (kVecTBody && Tb > 1) {
+            if (!rmsnorm_run(rs, st, ws, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(), rs.gdn_rn.ptr(),
+                             Tb64 * nv_l, dh, rms_eps))
                 return false;
+        } else {
+            for (int t = 0; t < Tb; ++t) {
+                if (!rmsnorm_run(rs, st, ws,
+                                 off16(rs.gdn_o_out.ptr(), static_cast<int64_t>(t) * vd_l),
+                                 gw.ssm_norm.ptr(),
+                                 off16(rs.gdn_rn.ptr(), static_cast<int64_t>(t) * vd_l), nv_l, dh,
+                                 rms_eps))
+                    return false;
+            }
         }
+        if (!op_sigmoid(st, ws, rs.gdn_bz.ptr(), rs.gdn_zsig.ptr(), {Tb * vd_l}, ACL_FLOAT16))
+            return fail(rs, "op_sigmoid(gdn z T)");
+        if (!op_mul(st, ws, rs.gdn_rn.ptr(), rs.gdn_zsig.ptr(), rs.gdn_gs.ptr(), {Tb, vd_l},
+                    {Tb, vd_l}, {Tb, vd_l}, ACL_FLOAT16))
+            return fail(rs, "op_mul(gdn gated T)");
     }
-    if (!op_sigmoid(st, ws, rs.gdn_bz.ptr(), rs.gdn_zsig.ptr(), {Tb * vd_l}, ACL_FLOAT16))
-        return fail(rs, "op_sigmoid(gdn z T)");
-    if (!op_mul(st, ws, rs.gdn_rn.ptr(), rs.gdn_zsig.ptr(), rs.gdn_gs.ptr(), {Tb, vd_l},
-                {Tb, vd_l}, {Tb, vd_l}, ACL_FLOAT16))
-        return fail(rs, "op_mul(gdn gated T)");
     if (!matmul_run(rs, st, ws, gw.sout, rs.gdn_gs.ptr(), rs.y_send.ptr(), Tb)) return false;
     if (!tp.allreduce_sum_fp16(r, rs.y_send.ptr(), rs.y_recv.ptr(),
                                static_cast<uint64_t>(H) * static_cast<uint64_t>(Tb), st))
@@ -2847,35 +3146,45 @@ bool DeviceQwen4Executor::Impl::gdn_forward(RankState& rs, int r, int gidx, void
             rs.gconv_state[static_cast<size_t>(gidx)].ptr(), rs.conv_idx_i32.ptr(),
             rs.gdn_conv_out.ptr(), 1, rs.C_conv_l, 4, rs.slots))
         return fail(rs, "causal_conv1d_v310");
-    if (!rmsnorm_run(rs, st, ws, rs.gdn_conv_out.ptr(), rs.gdn_l2_gamma.ptr(),
-                     rs.gdn_l2q.ptr(), nk_l, dh, 1e-6 / static_cast<double>(dh)))
-        return false;
-    if (!rmsnorm_run(rs, st, ws, off16(rs.gdn_conv_out.ptr(), kd_l),
-                     rs.gdn_l2_gamma.ptr(), rs.gdn_l2k.ptr(), nk_l, dh,
-                     1e-6 / static_cast<double>(dh)))
-        return false;
-    // g = ssm_a * softplus(a + dt_bias) in fp32 (ba_out = [b_local | a_local])
-    if (!op_cast(st, ws, off16(rs.gdn_ba_out.ptr(), nv_l), ACL_FLOAT16, rs.gate_a_f32.ptr(),
-                 ACL_FLOAT, {nv_l}))
-        return fail(rs, "op_cast(gdn a)");
-    if (!op_add(st, ws, rs.gate_a_f32.ptr(), gw.dt_bias.ptr(), rs.gate_b_f32.ptr(), {nv_l},
-                ACL_FLOAT))
-        return fail(rs, "op_add(gdn dt)");
-    if (!op_softplus(st, ws, rs.gate_b_f32.ptr(), rs.gate_c_f32.ptr(), {nv_l}, ACL_FLOAT))
-        return fail(rs, "op_softplus(gdn)");
-    if (!op_mul(st, ws, rs.gate_c_f32.ptr(), gw.ssm_a.ptr(), rs.gate_d_f32.ptr(), {nv_l},
-                {nv_l}, {nv_l}, ACL_FLOAT))
-        return fail(rs, "op_mul(gdn ssm_a)");
-    // beta = sigmoid(b) -> fp16
-    if (!op_cast(st, ws, rs.gdn_ba_out.ptr(), ACL_FLOAT16, rs.gate_a_f32.ptr(), ACL_FLOAT,
-                 {nv_l}))
-        return fail(rs, "op_cast(gdn b)");
-    if (!op_sigmoid(st, ws, rs.gate_a_f32.ptr(), rs.gate_b_f32.ptr(), {nv_l}, ACL_FLOAT))
-        return fail(rs, "op_sigmoid(gdn b)");
-    if (!op_cast(st, ws, rs.gate_b_f32.ptr(), ACL_FLOAT, rs.gate_beta_f16.ptr(), ACL_FLOAT16,
-                 {nv_l}))
-        return fail(rs, "op_cast(gdn beta)");
-    void* v_ptr = off16(rs.gdn_conv_out.ptr(), 2 * kd_l);
+    const bool fused_gdn = ensure_gdn_fused(rs) && nk_l == 8 && nv_l == 16 && dh == 128 && rs.C_conv_l == 4096;
+    if (fused_gdn) {
+        if (!launch_gdn_split_l2norm(rs.gdn_split_fn, st, rs.gdn_conv_out.ptr(), rs.gdn_l2q.ptr(),
+                                     rs.gdn_l2k.ptr(), rs.gdn_bv.ptr(), 1))
+            return fail(rs, "gdn_split_l2norm_f16");
+        if (!launch_gdn_gate_ba(rs.gdn_gate_fn, st, rs.gdn_ba_out.ptr(), gw.dt_bias.ptr(),
+                                gw.ssm_a.ptr(), rs.gate_d_f32.ptr(), rs.gate_beta_f16.ptr(), 1))
+            return fail(rs, "gdn_gate_ba_f16");
+    } else {
+        if (!rmsnorm_run(rs, st, ws, rs.gdn_conv_out.ptr(), rs.gdn_l2_gamma.ptr(),
+                         rs.gdn_l2q.ptr(), nk_l, dh, 1e-6 / static_cast<double>(dh)))
+            return false;
+        if (!rmsnorm_run(rs, st, ws, off16(rs.gdn_conv_out.ptr(), kd_l),
+                         rs.gdn_l2_gamma.ptr(), rs.gdn_l2k.ptr(), nk_l, dh,
+                         1e-6 / static_cast<double>(dh)))
+            return false;
+        // g = ssm_a * softplus(a + dt_bias) in fp32 (ba_out = [b_local | a_local])
+        if (!op_cast(st, ws, off16(rs.gdn_ba_out.ptr(), nv_l), ACL_FLOAT16, rs.gate_a_f32.ptr(),
+                     ACL_FLOAT, {nv_l}))
+            return fail(rs, "op_cast(gdn a)");
+        if (!op_add(st, ws, rs.gate_a_f32.ptr(), gw.dt_bias.ptr(), rs.gate_b_f32.ptr(), {nv_l},
+                    ACL_FLOAT))
+            return fail(rs, "op_add(gdn dt)");
+        if (!op_softplus(st, ws, rs.gate_b_f32.ptr(), rs.gate_c_f32.ptr(), {nv_l}, ACL_FLOAT))
+            return fail(rs, "op_softplus(gdn)");
+        if (!op_mul(st, ws, rs.gate_c_f32.ptr(), gw.ssm_a.ptr(), rs.gate_d_f32.ptr(), {nv_l},
+                    {nv_l}, {nv_l}, ACL_FLOAT))
+            return fail(rs, "op_mul(gdn ssm_a)");
+        // beta = sigmoid(b) -> fp16
+        if (!op_cast(st, ws, rs.gdn_ba_out.ptr(), ACL_FLOAT16, rs.gate_a_f32.ptr(), ACL_FLOAT,
+                     {nv_l}))
+            return fail(rs, "op_cast(gdn b)");
+        if (!op_sigmoid(st, ws, rs.gate_a_f32.ptr(), rs.gate_b_f32.ptr(), {nv_l}, ACL_FLOAT))
+            return fail(rs, "op_sigmoid(gdn b)");
+        if (!op_cast(st, ws, rs.gate_b_f32.ptr(), ACL_FLOAT, rs.gate_beta_f16.ptr(), ACL_FLOAT16,
+                     {nv_l}))
+            return fail(rs, "op_cast(gdn beta)");
+    }
+    void* v_ptr = fused_gdn ? rs.gdn_bv.ptr() : off16(rs.gdn_conv_out.ptr(), 2 * kd_l);
     if (!op_recurrent_gdn_v310(st, ws, rs.gdn_l2q.ptr(), rs.gdn_l2k.ptr(), v_ptr,
                                rs.gate_beta_f16.ptr(),
                                rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
@@ -2883,15 +3192,23 @@ bool DeviceQwen4Executor::Impl::gdn_forward(RankState& rs, int r, int gidx, void
                                rs.gate_d_f32.ptr(), nullptr, rs.gdn_o_out.ptr(), 1, nk_l, nv_l,
                                dh, rs.slots, 1, 1.0f / std::sqrt(static_cast<float>(dh))))
         return fail(rs, "recurrent_gdn_v310");
-    if (!rmsnorm_run(rs, st, ws, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(), rs.gdn_rn.ptr(), nv_l,
-                     dh, rms_eps))
-        return false;
-    void* z_ptr = off16(rs.gdn_qkvz_out.ptr(), 2 * kd_l + vd_l);
-    if (!op_sigmoid(st, ws, z_ptr, rs.gdn_zsig.ptr(), {nv_l, dh}, ACL_FLOAT16))
-        return fail(rs, "op_sigmoid(gdn z)");
-    if (!op_mul(st, ws, rs.gdn_rn.ptr(), rs.gdn_zsig.ptr(), rs.gdn_gs.ptr(), {nv_l, dh},
-                {nv_l, dh}, {nv_l, dh}, ACL_FLOAT16))
-        return fail(rs, "op_mul(gdn gated)");
+    if (fused_gdn) {
+        if (!launch_gdn_out_norm_z(rs.gdn_out_fn, st, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(),
+                                   rs.gdn_qkvz_out.ptr(), rs.gdn_gs.ptr(), 1,
+                                   2 * kd_l + 2 * vd_l, 2 * kd_l + vd_l,
+                                   static_cast<float>(rms_eps)))
+            return fail(rs, "gdn_out_norm_z_f16");
+    } else {
+        if (!rmsnorm_run(rs, st, ws, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(), rs.gdn_rn.ptr(), nv_l,
+                         dh, rms_eps))
+            return false;
+        void* z_ptr = off16(rs.gdn_qkvz_out.ptr(), 2 * kd_l + vd_l);
+        if (!op_sigmoid(st, ws, z_ptr, rs.gdn_zsig.ptr(), {nv_l, dh}, ACL_FLOAT16))
+            return fail(rs, "op_sigmoid(gdn z)");
+        if (!op_mul(st, ws, rs.gdn_rn.ptr(), rs.gdn_zsig.ptr(), rs.gdn_gs.ptr(), {nv_l, dh},
+                    {nv_l, dh}, {nv_l, dh}, ACL_FLOAT16))
+            return fail(rs, "op_mul(gdn gated)");
+    }
     if (!matmul_run(rs, st, ws, gw.sout, rs.gdn_gs.ptr(), rs.y_send.ptr(), 1)) return false;
     if (!tp.allreduce_sum_fp16(r, rs.y_send.ptr(), rs.y_recv.ptr(),
                                static_cast<uint64_t>(H), st))
@@ -3047,7 +3364,23 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const Q
     }();
     const int64_t Tb64 = Tb;
     const std::vector<int64_t> kv_var_dims = {nkv_l, rs.slots, max_seq, hd};
-    if (kVecTBody && Tb > 1) {
+    const bool fused_qm = ensure_qm_fused(rs) && nq_l == 8 && nkv_l == 1 && hd == 256 &&
+                          rope_dim == 64 && Nqkv == 4608;
+    if (fused_qm) {
+        if (!launch_qsa_qknorm_rope(rs.qsa_qkn_fn, st, rs.qkv_out.ptr(), qw.q_norm.ptr(),
+                                    qw.k_norm.ptr(), rs.rope_cs.ptr(), rs.q_rope_b.ptr(),
+                                    rs.k_rope_b.ptr(), rs.v_scatter_b.ptr(), Tb64,
+                                    static_cast<float>(rms_eps)))
+            return fail(rs, "qsa_qknorm_rope_f16 T");
+        if (!kv_scatter_maybe_i8(st, ws, rs.kv_i8, rs.kv_q_i8_tmp, rs.kv_s_f32_tmp, rs.kv_s_f16_tmp,
+                                 kvk, rs.cur_kv_ks, kv_var_dims, rs.kv_idx_i32.ptr(),
+                                 {Tb64 * nkv_l, 3}, rs.k_rope_b.ptr(), Tb64 * nkv_l, hd))
+            return fail(rs, "scatter kv k T fused");
+        if (!kv_scatter_maybe_i8(st, ws, rs.kv_i8, rs.kv_q_i8_tmp, rs.kv_s_f32_tmp, rs.kv_s_f16_tmp,
+                                 kvv, rs.cur_kv_vs, kv_var_dims, rs.kv_idx_i32.ptr(),
+                                 {Tb64 * nkv_l, 3}, rs.v_scatter_b.ptr(), Tb64 * nkv_l, hd))
+            return fail(rs, "scatter kv v T fused");
+    } else if (kVecTBody && Tb > 1) {
         if (!op_muls_v(st, ws,
                        nd_strided(rs.qkv_out.ptr(), {Tb64, qdim_l}, {Nqkv, 1}, {Tb64, Nqkv}, 0),
                        1.0f, nd_dense(rs.q_norm_in.ptr(), {Tb64, qdim_l}), ACL_FLOAT16) ||
@@ -3254,7 +3587,11 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_T(RankState& rs, int r, const Q
             }
         }
     }
-    if (kVecTBody && Tb > 1) {
+    if (fused_qm) {
+        if (!launch_qsa_gate_mul(rs.qsa_gate_fn, st, rs.attn_b.ptr(), rs.qkv_out.ptr(),
+                                 rs.attn_gated.ptr(), Tb64))
+            return fail(rs, "qsa_gate_mul_f16 T");
+    } else if (kVecTBody && Tb > 1) {
         if (!op_sigmoid_v(st, ws,
                           nd_strided(rs.qkv_out.ptr(), {Tb64, qdim_l}, {Nqkv, 1}, {Tb64, Nqkv},
                                      qdim_l),
@@ -4112,63 +4449,73 @@ bool DeviceQwen4Executor::Impl::gdn_forward_B(RankState& rs, int r, int gidx, vo
             rs.gconv_state[static_cast<size_t>(gidx)].ptr(), rs.gconv_idx_slot_i32.ptr(),
             rs.gdn_conv_out.ptr(), B, Cc, 4, rs.slots, 1, -1))
         return fail(rs, "causal_conv1d_v310 B");
-    for (int b = 0; b < B; ++b) {
-        const int64_t coff = static_cast<int64_t>(b) * Cc;
-        if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff), 1.0f,
-                     off16(rs.gdn_bq.ptr(), static_cast<int64_t>(b) * kd_l), {kd_l},
-                     ACL_FLOAT16))
-            return fail(rs, "gdn compact q B");
-        if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff + kd_l), 1.0f,
-                     off16(rs.gdn_bk.ptr(), static_cast<int64_t>(b) * kd_l), {kd_l},
-                     ACL_FLOAT16))
-            return fail(rs, "gdn compact k B");
-        if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff + 2 * kd_l), 1.0f,
-                     off16(rs.gdn_bv.ptr(), static_cast<int64_t>(b) * vd_l), {vd_l},
-                     ACL_FLOAT16))
-            return fail(rs, "gdn compact v B");
-        if (!op_muls(st, ws,
-                     off16(rs.gdn_qkvz_out.ptr(),
-                           static_cast<int64_t>(b) * Nqkv + 2 * kd_l + vd_l),
-                     1.0f, off16(rs.gdn_bz.ptr(), static_cast<int64_t>(b) * vd_l), {vd_l},
-                     ACL_FLOAT16))
-            return fail(rs, "gdn compact z B");
-    }
-    for (int b = 0; b < B; ++b) {
-        if (!rmsnorm_run(rs, st, ws, off16(rs.gdn_bq.ptr(), static_cast<int64_t>(b) * kd_l),
-                         rs.gdn_l2_gamma.ptr(),
-                         off16(rs.gdn_l2q.ptr(), static_cast<int64_t>(b) * kd_l), nk_l, dh,
-                         1e-6 / static_cast<double>(dh)))
-            return false;
-        if (!rmsnorm_run(rs, st, ws, off16(rs.gdn_bk.ptr(), static_cast<int64_t>(b) * kd_l),
-                         rs.gdn_l2_gamma.ptr(),
-                         off16(rs.gdn_l2k.ptr(), static_cast<int64_t>(b) * kd_l), nk_l, dh,
-                         1e-6 / static_cast<double>(dh)))
-            return false;
-    }
-    for (int b = 0; b < B; ++b) {
-        const int64_t boff = static_cast<int64_t>(b) * 2 * nv_l;
-        const int64_t goff = static_cast<int64_t>(b) * nv_l;
-        if (!op_cast(st, ws, off16(rs.gdn_ba_out.ptr(), boff + nv_l), ACL_FLOAT16,
-                     off32(rs.gate_a_f32.ptr(), goff), ACL_FLOAT, {nv_l}))
-            return fail(rs, "op_cast(gdn a B)");
-        if (!op_add(st, ws, off32(rs.gate_a_f32.ptr(), goff), gw.dt_bias.ptr(),
-                    off32(rs.gate_b_f32.ptr(), goff), {nv_l}, ACL_FLOAT))
-            return fail(rs, "op_add(gdn dt B)");
-        if (!op_softplus(st, ws, off32(rs.gate_b_f32.ptr(), goff),
-                         off32(rs.gate_c_f32.ptr(), goff), {nv_l}, ACL_FLOAT))
-            return fail(rs, "op_softplus(gdn B)");
-        if (!op_mul(st, ws, off32(rs.gate_c_f32.ptr(), goff), gw.ssm_a.ptr(),
-                    off32(rs.gate_d_f32.ptr(), goff), {nv_l}, {nv_l}, {nv_l}, ACL_FLOAT))
-            return fail(rs, "op_mul(gdn ssm_a B)");
-        if (!op_cast(st, ws, off16(rs.gdn_ba_out.ptr(), boff), ACL_FLOAT16,
-                     off32(rs.gate_a_f32.ptr(), goff), ACL_FLOAT, {nv_l}))
-            return fail(rs, "op_cast(gdn b B)");
-        if (!op_sigmoid(st, ws, off32(rs.gate_a_f32.ptr(), goff),
+    const bool fused_gdn = ensure_gdn_fused(rs) && nk_l == 8 && nv_l == 16 && dh == 128 && Cc == 4096;
+    if (fused_gdn) {
+        if (!launch_gdn_split_l2norm(rs.gdn_split_fn, st, rs.gdn_conv_out.ptr(), rs.gdn_l2q.ptr(),
+                                     rs.gdn_l2k.ptr(), rs.gdn_bv.ptr(), B))
+            return fail(rs, "gdn_split_l2norm_f16 B");
+        if (!launch_gdn_gate_ba(rs.gdn_gate_fn, st, rs.gdn_ba_out.ptr(), gw.dt_bias.ptr(),
+                                gw.ssm_a.ptr(), rs.gate_d_f32.ptr(), rs.gate_beta_f16.ptr(), B))
+            return fail(rs, "gdn_gate_ba_f16 B");
+    } else {
+        for (int b = 0; b < B; ++b) {
+            const int64_t coff = static_cast<int64_t>(b) * Cc;
+            if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff), 1.0f,
+                         off16(rs.gdn_bq.ptr(), static_cast<int64_t>(b) * kd_l), {kd_l},
+                         ACL_FLOAT16))
+                return fail(rs, "gdn compact q B");
+            if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff + kd_l), 1.0f,
+                         off16(rs.gdn_bk.ptr(), static_cast<int64_t>(b) * kd_l), {kd_l},
+                         ACL_FLOAT16))
+                return fail(rs, "gdn compact k B");
+            if (!op_muls(st, ws, off16(rs.gdn_conv_out.ptr(), coff + 2 * kd_l), 1.0f,
+                         off16(rs.gdn_bv.ptr(), static_cast<int64_t>(b) * vd_l), {vd_l},
+                         ACL_FLOAT16))
+                return fail(rs, "gdn compact v B");
+            if (!op_muls(st, ws,
+                         off16(rs.gdn_qkvz_out.ptr(),
+                               static_cast<int64_t>(b) * Nqkv + 2 * kd_l + vd_l),
+                         1.0f, off16(rs.gdn_bz.ptr(), static_cast<int64_t>(b) * vd_l), {vd_l},
+                         ACL_FLOAT16))
+                return fail(rs, "gdn compact z B");
+        }
+        for (int b = 0; b < B; ++b) {
+            if (!rmsnorm_run(rs, st, ws, off16(rs.gdn_bq.ptr(), static_cast<int64_t>(b) * kd_l),
+                             rs.gdn_l2_gamma.ptr(),
+                             off16(rs.gdn_l2q.ptr(), static_cast<int64_t>(b) * kd_l), nk_l, dh,
+                             1e-6 / static_cast<double>(dh)))
+                return false;
+            if (!rmsnorm_run(rs, st, ws, off16(rs.gdn_bk.ptr(), static_cast<int64_t>(b) * kd_l),
+                             rs.gdn_l2_gamma.ptr(),
+                             off16(rs.gdn_l2k.ptr(), static_cast<int64_t>(b) * kd_l), nk_l, dh,
+                             1e-6 / static_cast<double>(dh)))
+                return false;
+        }
+        for (int b = 0; b < B; ++b) {
+            const int64_t boff = static_cast<int64_t>(b) * 2 * nv_l;
+            const int64_t goff = static_cast<int64_t>(b) * nv_l;
+            if (!op_cast(st, ws, off16(rs.gdn_ba_out.ptr(), boff + nv_l), ACL_FLOAT16,
+                         off32(rs.gate_a_f32.ptr(), goff), ACL_FLOAT, {nv_l}))
+                return fail(rs, "op_cast(gdn a B)");
+            if (!op_add(st, ws, off32(rs.gate_a_f32.ptr(), goff), gw.dt_bias.ptr(),
                         off32(rs.gate_b_f32.ptr(), goff), {nv_l}, ACL_FLOAT))
-            return fail(rs, "op_sigmoid(gdn b B)");
-        if (!op_cast(st, ws, off32(rs.gate_b_f32.ptr(), goff), ACL_FLOAT,
-                     off16(rs.gate_beta_f16.ptr(), goff), ACL_FLOAT16, {nv_l}))
-            return fail(rs, "op_cast(gdn beta B)");
+                return fail(rs, "op_add(gdn dt B)");
+            if (!op_softplus(st, ws, off32(rs.gate_b_f32.ptr(), goff),
+                             off32(rs.gate_c_f32.ptr(), goff), {nv_l}, ACL_FLOAT))
+                return fail(rs, "op_softplus(gdn B)");
+            if (!op_mul(st, ws, off32(rs.gate_c_f32.ptr(), goff), gw.ssm_a.ptr(),
+                        off32(rs.gate_d_f32.ptr(), goff), {nv_l}, {nv_l}, {nv_l}, ACL_FLOAT))
+                return fail(rs, "op_mul(gdn ssm_a B)");
+            if (!op_cast(st, ws, off16(rs.gdn_ba_out.ptr(), boff), ACL_FLOAT16,
+                         off32(rs.gate_a_f32.ptr(), goff), ACL_FLOAT, {nv_l}))
+                return fail(rs, "op_cast(gdn b B)");
+            if (!op_sigmoid(st, ws, off32(rs.gate_a_f32.ptr(), goff),
+                            off32(rs.gate_b_f32.ptr(), goff), {nv_l}, ACL_FLOAT))
+                return fail(rs, "op_sigmoid(gdn b B)");
+            if (!op_cast(st, ws, off32(rs.gate_b_f32.ptr(), goff), ACL_FLOAT,
+                         off16(rs.gate_beta_f16.ptr(), goff), ACL_FLOAT16, {nv_l}))
+                return fail(rs, "op_cast(gdn beta B)");
+        }
     }
     // one batched recurrent launch (T=B tokens, num_seqs=B, each sequence 1
     // token in its own slot via the staged ssm_state_indices; verified
@@ -4180,19 +4527,26 @@ bool DeviceQwen4Executor::Impl::gdn_forward_B(RankState& rs, int r, int gidx, vo
             nullptr, rs.gdn_o_out.ptr(), B, nk_l, nv_l, dh, rs.slots, B,
             1.0f / std::sqrt(static_cast<float>(dh))))
         return fail(rs, "recurrent_gdn_v310 B");
-    for (int b = 0; b < B; ++b) {
-        if (!rmsnorm_run(rs, st, ws, off16(rs.gdn_o_out.ptr(), static_cast<int64_t>(b) * vd_l),
-                         gw.ssm_norm.ptr(),
-                         off16(rs.gdn_rn.ptr(), static_cast<int64_t>(b) * vd_l), nv_l, dh,
-                         rms_eps))
-            return false;
+    if (fused_gdn) {
+        if (!launch_gdn_out_norm_z(rs.gdn_out_fn, st, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(),
+                                   rs.gdn_qkvz_out.ptr(), rs.gdn_gs.ptr(), B, Nqkv,
+                                   2 * kd_l + vd_l, static_cast<float>(rms_eps)))
+            return fail(rs, "gdn_out_norm_z_f16 B");
+    } else {
+        for (int b = 0; b < B; ++b) {
+            if (!rmsnorm_run(rs, st, ws, off16(rs.gdn_o_out.ptr(), static_cast<int64_t>(b) * vd_l),
+                             gw.ssm_norm.ptr(),
+                             off16(rs.gdn_rn.ptr(), static_cast<int64_t>(b) * vd_l), nv_l, dh,
+                             rms_eps))
+                return false;
+        }
+        if (!op_sigmoid(st, ws, rs.gdn_bz.ptr(), rs.gdn_zsig.ptr(),
+                        {static_cast<int64_t>(B) * vd_l}, ACL_FLOAT16))
+            return fail(rs, "op_sigmoid(gdn z B)");
+        if (!op_mul(st, ws, rs.gdn_rn.ptr(), rs.gdn_zsig.ptr(), rs.gdn_gs.ptr(), {B, vd_l},
+                    {B, vd_l}, {B, vd_l}, ACL_FLOAT16))
+            return fail(rs, "op_mul(gdn gated B)");
     }
-    if (!op_sigmoid(st, ws, rs.gdn_bz.ptr(), rs.gdn_zsig.ptr(),
-                    {static_cast<int64_t>(B) * vd_l}, ACL_FLOAT16))
-        return fail(rs, "op_sigmoid(gdn z B)");
-    if (!op_mul(st, ws, rs.gdn_rn.ptr(), rs.gdn_zsig.ptr(), rs.gdn_gs.ptr(), {B, vd_l},
-                {B, vd_l}, {B, vd_l}, ACL_FLOAT16))
-        return fail(rs, "op_mul(gdn gated B)");
     if (!matmul_run(rs, st, ws, gw.sout, rs.gdn_gs.ptr(), rs.y_send.ptr(), B)) return false;
     if (!tp.allreduce_sum_fp16(r, rs.y_send.ptr(), rs.y_recv.ptr(),
                                static_cast<uint64_t>(H) * static_cast<uint64_t>(B), st))
@@ -4391,39 +4745,52 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward(RankState& rs, int r, uint32_t 
                 mw.offset_dn.ptr(), mw.wsum_dn.ptr(), rs.moe_topk_idx_i32.ptr(),
                 rs.moe_down_out_f16.ptr(), tk, tk, E, Hn, Wml))
             return fail(rs, "w4a8 routed down");
-        // fp32 weighted reduction over the tk selected experts
-        if (!op_cast(st, ws, rs.moe_down_out_f16.ptr(), ACL_FLOAT16, rs.moe_routed_f32.ptr(),
-                     ACL_FLOAT, {1, tk, Hn}))
-            return fail(rs, "moe cast down out");
-        if (!op_mul(st, ws, rs.moe_routed_f32.ptr(), rs.moe_w_f32.ptr(),
-                    rs.moe_weighted_f32.ptr(), {1, tk, Hn}, {1, tk, 1}, {1, tk, Hn},
-                    ACL_FLOAT))
-            return fail(rs, "moe mul router weights");
-        if (!op_reduce_sum(st, ws, rs.moe_weighted_f32.ptr(), rs.moe_routed_sum_f32.ptr(),
-                           {1, tk, Hn}, {1, Hn}, 1, false, ACL_FLOAT))
-            return fail(rs, "moe reduce routed sum");
-        if (!op_cast(st, ws, rs.moe_routed_sum_f32.ptr(), ACL_FLOAT,
-                     rs.moe_routed_sum_f16.ptr(), ACL_FLOAT16, {1, Hn}))
-            return fail(rs, "moe cast routed sum");
-        // shared expert slice: fused gate_up -> silu(g)*u -> down * sigmoid(sgin.x)
-        if (!matmul_run(rs, st, ws, mw.sgu, x, rs.moe_sgu_out.ptr(), 1)) return false;
-        if (!op_silu(st, ws, rs.moe_sgu_out.ptr(), rs.moe_sg_silu.ptr(), {1, SWl}, ACL_FLOAT16))
-            return fail(rs, "moe shared silu");
-        if (!op_mul(st, ws, rs.moe_sg_silu.ptr(), off16(rs.moe_sgu_out.ptr(), SWl),
-                    rs.moe_sh_act.ptr(), {1, SWl}, {1, SWl}, {1, SWl}, ACL_FLOAT16))
-            return fail(rs, "moe shared mul");
-        if (!matmul_run(rs, st, ws, mw.sd, rs.moe_sh_act.ptr(), rs.moe_sd_out.ptr(), 1))
-            return false;
-        if (!op_mul(st, ws, rs.moe_sd_out.ptr(), rs.moe_sgin_sig_f16.ptr(),
-                    rs.moe_shared_scaled.ptr(), {1, Hn}, {1, 1}, {1, Hn}, ACL_FLOAT16))
-            return fail(rs, "moe shared scale");
-        // partial total for this slice -> accumulator / final output
         void* out_ptr = (nchunks == 1)
                             ? rs.y_send.ptr()
                             : (sc == 0 ? rs.moe_chunk_a.ptr() : rs.moe_chunk_b.ptr());
-        if (!op_add(st, ws, rs.moe_routed_sum_f16.ptr(), rs.moe_shared_scaled.ptr(), out_ptr,
-                    {1, Hn}, ACL_FLOAT16))
-            return fail(rs, "moe add routed+shared");
+        const bool fused_moe_cb = ensure_qm_fused(rs) && Hn == 2048 && tk == 8 && SWl == 256;
+        if (fused_moe_cb) {
+            if (!matmul_run(rs, st, ws, mw.sgu, x, rs.moe_sgu_out.ptr(), 1)) return false;
+            if (!launch_moe_shared_swiglu(rs.moe_shswi_fn, st, rs.moe_sgu_out.ptr(),
+                                          rs.moe_sh_act.ptr(), 1))
+                return fail(rs, "moe_shared_swiglu_f16");
+            if (!matmul_run(rs, st, ws, mw.sd, rs.moe_sh_act.ptr(), rs.moe_sd_out.ptr(), 1))
+                return false;
+            if (!launch_moe_weighted_combine(rs.moe_cb_fn, st, rs.moe_down_out_f16.ptr(),
+                                             rs.moe_w_f32.ptr(), rs.moe_sd_out.ptr(),
+                                             rs.moe_sgin_sig_f16.ptr(), out_ptr, 1))
+                return fail(rs, "moe_weighted_combine_f16");
+        } else {
+            // fp32 weighted reduction over the tk selected experts
+            if (!op_cast(st, ws, rs.moe_down_out_f16.ptr(), ACL_FLOAT16, rs.moe_routed_f32.ptr(),
+                         ACL_FLOAT, {1, tk, Hn}))
+                return fail(rs, "moe cast down out");
+            if (!op_mul(st, ws, rs.moe_routed_f32.ptr(), rs.moe_w_f32.ptr(),
+                        rs.moe_weighted_f32.ptr(), {1, tk, Hn}, {1, tk, 1}, {1, tk, Hn},
+                        ACL_FLOAT))
+                return fail(rs, "moe mul router weights");
+            if (!op_reduce_sum(st, ws, rs.moe_weighted_f32.ptr(), rs.moe_routed_sum_f32.ptr(),
+                               {1, tk, Hn}, {1, Hn}, 1, false, ACL_FLOAT))
+                return fail(rs, "moe reduce routed sum");
+            if (!op_cast(st, ws, rs.moe_routed_sum_f32.ptr(), ACL_FLOAT,
+                         rs.moe_routed_sum_f16.ptr(), ACL_FLOAT16, {1, Hn}))
+                return fail(rs, "moe cast routed sum");
+            // shared expert slice: fused gate_up -> silu(g)*u -> down * sigmoid(sgin.x)
+            if (!matmul_run(rs, st, ws, mw.sgu, x, rs.moe_sgu_out.ptr(), 1)) return false;
+            if (!op_silu(st, ws, rs.moe_sgu_out.ptr(), rs.moe_sg_silu.ptr(), {1, SWl}, ACL_FLOAT16))
+                return fail(rs, "moe shared silu");
+            if (!op_mul(st, ws, rs.moe_sg_silu.ptr(), off16(rs.moe_sgu_out.ptr(), SWl),
+                        rs.moe_sh_act.ptr(), {1, SWl}, {1, SWl}, {1, SWl}, ACL_FLOAT16))
+                return fail(rs, "moe shared mul");
+            if (!matmul_run(rs, st, ws, mw.sd, rs.moe_sh_act.ptr(), rs.moe_sd_out.ptr(), 1))
+                return false;
+            if (!op_mul(st, ws, rs.moe_sd_out.ptr(), rs.moe_sgin_sig_f16.ptr(),
+                        rs.moe_shared_scaled.ptr(), {1, Hn}, {1, 1}, {1, Hn}, ACL_FLOAT16))
+                return fail(rs, "moe shared scale");
+            if (!op_add(st, ws, rs.moe_routed_sum_f16.ptr(), rs.moe_shared_scaled.ptr(), out_ptr,
+                        {1, Hn}, ACL_FLOAT16))
+                return fail(rs, "moe add routed+shared");
+        }
     }
     if (nchunks == 2) {
         if (!op_add(st, ws, rs.moe_chunk_a.ptr(), rs.moe_chunk_b.ptr(), rs.y_send.ptr(),
@@ -4633,8 +5000,7 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
                     return fail(rs, "w4a8_pack(mid grouped)");
             }
             prof_mark(rs, st, 36, sp);  // moe_sub: swiglu+pack
-            // Reuse moe_routed_f32 as temporary dn_grouped_f16 [R_tot, Hn], then
-            // unpermute back into moe_down_out_f16 [Tb, tk, Hn].
+            // Reuse moe_routed_f32 as temporary dn_grouped_f16 [R_tot, Hn].
             if (!op_w4a8_int4_matmul_grouped(
                     st, ws, rs.moe_d_low.ptr(), rs.moe_d_high.ptr(),
                     rs.moe_d_scale.ptr(), rs.moe_d_sum.ptr(), mw.codes_dn.ptr(),
@@ -4642,18 +5008,21 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
                     rs.moe_group_ends_i64.ptr(), rs.moe_routed_f32.ptr(), R_tot, E, Hn, Wml))
                 return fail(rs, "w4a8 grouped down T");
             prof_mark(rs, st, 37, sp);  // moe_sub: grouped down
-            if (!op_index_select_rows(st, ws, rs.moe_routed_f32.ptr(), R_tot, Hn,
-                                      ACL_FLOAT16, rs.moe_inv_perm_i32.ptr(), R_tot,
-                                      rs.moe_down_out_f16.ptr()))
-                return fail(rs, "moe grouped unpermute T");
+            const bool skip_unpermute =
+                !(std::getenv("PROTO_HCCL_OVERLAP") && std::getenv("PROTO_HCCL_OVERLAP")[0] == '1' &&
+                  nchunks == 1 && tp.world_size() == 2 && Tb >= 64) &&
+                ensure_qm_fused(rs) && Hn == 2048 && tk == 8 && SWl == 256;
+            if (!skip_unpermute) {
+                if (!op_index_select_rows(st, ws, rs.moe_routed_f32.ptr(), R_tot, Hn,
+                                          ACL_FLOAT16, rs.moe_inv_perm_i32.ptr(), R_tot,
+                                          rs.moe_down_out_f16.ptr()))
+                    return fail(rs, "moe grouped unpermute T");
+            }
             prof_mark(rs, st, 38, sp);  // moe_sub: unpermute
         } else {
-        // Phase 7: the routed W4A8 Cube kernel requires out_rows <= 128
-        // (rows_tk = mc*tk <= 128 -> mc <= 16 rows for topk=8). Tb <= 16 runs
-        // one chunk with the original full-batch shape (bit-identical op
-        // sequence); Tb > 16 runs up to two 16-row chunks into disjoint
-        // scratch row ranges.
-        constexpr int kMaxRowsPerChunk = 16;
+        // Round 2: W4A8 v5c stack-fixed routed kernel supports up to 256 routes
+        // (mc <= 32 rows for topk=8), enabling single-chunk quad-8 and pair-16!
+        constexpr int kMaxRowsPerChunk = 32;
         for (int m0 = 0; m0 < Tb; m0 += kMaxRowsPerChunk) {
             const int mc = std::min(kMaxRowsPerChunk, Tb - m0);
             const int rows_tk_c = mc * tk;
@@ -4691,63 +5060,85 @@ bool DeviceQwen4Executor::Impl::moe_w4a8_forward_T(RankState& rs, int r, uint32_
         }
         }
         prof_mark(rs, st, 20, pprev);  // moe routed gate_up/swiglu/down
-        // Weighted sum of tk experts via FP16 BMM (FP32 Cube accumulate) instead of
-        // 4 full FP32 vector passes (18 MB vs 152 MB HBM traffic per layer at Tb=512).
-        // Reuse moe_routed_f32 scratch for the tiny [Tb, tk] FP16 router weights.
-        if (!op_cast(st, ws, rs.moe_w_f32.ptr(), ACL_FLOAT,
-                     rs.moe_routed_f32.ptr(), ACL_FLOAT16, {Tb, tk}))
-            return fail(rs, "moe cast router weights f16 T");
-        if (!op_bmm(st, ws, rs.moe_routed_f32.ptr(), rs.moe_down_out_f16.ptr(),
-                    rs.moe_routed_sum_f16.ptr(), Tb, 1, tk, Hn, false, ACL_FLOAT16))
-            return fail(rs, "moe weighted sum bmm T");
-        prof_mark(rs, st, 21, pprev);  // moe weighted sum
         static const bool kHcclOverlap = [] {
             const char* e = std::getenv("PROTO_HCCL_OVERLAP");
             return e && e[0] == '1';
         }();
         const bool do_hccl_ovl = kHcclOverlap && (nchunks == 1) && (tp.world_size() == 2) && (Tb >= 64);
-        if (do_hccl_ovl) {
-            if (!tp.allreduce_sum_fp16_async(r, rs.moe_routed_sum_f16.ptr(), rs.y_recv.ptr(),
-                                             static_cast<uint64_t>(Hn) * static_cast<uint64_t>(Tb), st))
-                return fail(rs, "allreduce_async(moe routed T)");
-        }
-        if (!matmul_run(rs, st, ws, mw.sgu, x, rs.moe_sgu_out.ptr(), Tb)) return false;
-        if (!op_silu_v(st, ws,
-                       nd_strided(rs.moe_sgu_out.ptr(), {Tb, SWl}, {2 * SWl, 1}, {Tb, 2 * SWl}, 0),
-                       nd_dense(rs.moe_sg_silu.ptr(), {Tb, SWl}), ACL_FLOAT16))
-            return fail(rs, "moe shared silu T");
-        if (!op_mul_v(st, ws, nd_dense(rs.moe_sg_silu.ptr(), {Tb, SWl}),
-                      nd_strided(rs.moe_sgu_out.ptr(), {Tb, SWl}, {2 * SWl, 1}, {Tb, 2 * SWl},
-                                 SWl),
-                      nd_dense(rs.moe_sh_act.ptr(), {Tb, SWl}), ACL_FLOAT16))
-            return fail(rs, "moe shared mul T");
-        if (!matmul_run(rs, st, ws, mw.sd, rs.moe_sh_act.ptr(), rs.moe_sd_out.ptr(), Tb))
-            return false;
-        // Phase 7b: batched shared-expert scale across all rows (strided [Tb,1]
-        // view over moe_sgin_sig_f16 [Tb,16]).
-        if (!op_mul_v(st, ws, nd_dense(rs.moe_sd_out.ptr(), {Tb, Hn}),
-                      nd_strided(rs.moe_sgin_sig_f16.ptr(), {Tb, 1}, {16, 1}, {Tb, 16}, 0),
-                      nd_dense(rs.moe_shared_scaled.ptr(), {Tb, Hn}), ACL_FLOAT16))
-            return fail(rs, "moe shared scale T");
-        prof_mark(rs, st, 19, pprev);  // moe shared expert
-        if (do_hccl_ovl) {
-            if (!tp.wait_comm(r, st)) return fail(rs, "wait_comm(moe routed T)");
-            if (!tp.allreduce_sum_fp16(r, rs.moe_shared_scaled.ptr(), rs.y_send.ptr(),
-                                       static_cast<uint64_t>(Hn) * static_cast<uint64_t>(Tb), st))
-                return fail(rs, "allreduce(moe shared T)");
-            if (!op_add(st, ws, rs.y_recv.ptr(), rs.y_send.ptr(), rs.y_recv.ptr(),
-                        {Tb, Hn}, ACL_FLOAT16))
-                return fail(rs, "moe add ar(routed+shared) T");
-            prof_mark(rs, st, 21, pprev);
-            return true;
-        }
         void* out_ptr = (nchunks == 1)
                             ? rs.y_send.ptr()
                             : (sc == 0 ? rs.moe_chunk_a.ptr() : rs.moe_chunk_b.ptr());
-        if (!op_add(st, ws, rs.moe_routed_sum_f16.ptr(), rs.moe_shared_scaled.ptr(), out_ptr,
-                    {Tb, Hn}, ACL_FLOAT16))
-            return fail(rs, "moe add routed+shared T");
-        prof_mark(rs, st, 21, pprev);  // moe combine
+        const bool fused_moe_cb =
+            !do_hccl_ovl && ensure_qm_fused(rs) && Hn == 2048 && tk == 8 && SWl == 256;
+        if (fused_moe_cb) {
+            if (!matmul_run(rs, st, ws, mw.sgu, x, rs.moe_sgu_out.ptr(), Tb)) return false;
+            if (!launch_moe_shared_swiglu(rs.moe_shswi_fn, st, rs.moe_sgu_out.ptr(),
+                                          rs.moe_sh_act.ptr(), Tb))
+                return fail(rs, "moe_shared_swiglu_f16 T");
+            if (!matmul_run(rs, st, ws, mw.sd, rs.moe_sh_act.ptr(), rs.moe_sd_out.ptr(), Tb))
+                return false;
+            prof_mark(rs, st, 19, pprev);  // moe shared expert
+            if (use_grouped) {
+                if (!launch_moe_weighted_combine_indexed(rs.moe_cb_idx_fn, st,
+                                                         rs.moe_routed_f32.ptr(),
+                                                         rs.moe_inv_perm_i32.ptr(),
+                                                         rs.moe_w_f32.ptr(), rs.moe_sd_out.ptr(),
+                                                         rs.moe_sgin_sig_f16.ptr(), out_ptr, Tb,
+                                                         R_tot))
+                    return fail(rs, "moe_weighted_combine_indexed_f16 T");
+            } else {
+                if (!launch_moe_weighted_combine(rs.moe_cb_fn, st, rs.moe_down_out_f16.ptr(),
+                                                 rs.moe_w_f32.ptr(), rs.moe_sd_out.ptr(),
+                                                 rs.moe_sgin_sig_f16.ptr(), out_ptr, Tb))
+                    return fail(rs, "moe_weighted_combine_f16 T");
+            }
+            prof_mark(rs, st, 21, pprev);  // moe combine
+        } else {
+            if (!op_cast(st, ws, rs.moe_w_f32.ptr(), ACL_FLOAT,
+                         rs.moe_routed_f32.ptr(), ACL_FLOAT16, {Tb, tk}))
+                return fail(rs, "moe cast router weights f16 T");
+            if (!op_bmm(st, ws, rs.moe_routed_f32.ptr(), rs.moe_down_out_f16.ptr(),
+                        rs.moe_routed_sum_f16.ptr(), Tb, 1, tk, Hn, false, ACL_FLOAT16))
+                return fail(rs, "moe weighted sum bmm T");
+            prof_mark(rs, st, 21, pprev);  // moe weighted sum
+            if (do_hccl_ovl) {
+                if (!tp.allreduce_sum_fp16_async(r, rs.moe_routed_sum_f16.ptr(), rs.y_recv.ptr(),
+                                                 static_cast<uint64_t>(Hn) * static_cast<uint64_t>(Tb), st))
+                    return fail(rs, "allreduce_async(moe routed T)");
+            }
+            if (!matmul_run(rs, st, ws, mw.sgu, x, rs.moe_sgu_out.ptr(), Tb)) return false;
+            if (!op_silu_v(st, ws,
+                           nd_strided(rs.moe_sgu_out.ptr(), {Tb, SWl}, {2 * SWl, 1}, {Tb, 2 * SWl}, 0),
+                           nd_dense(rs.moe_sg_silu.ptr(), {Tb, SWl}), ACL_FLOAT16))
+                return fail(rs, "moe shared silu T");
+            if (!op_mul_v(st, ws, nd_dense(rs.moe_sg_silu.ptr(), {Tb, SWl}),
+                          nd_strided(rs.moe_sgu_out.ptr(), {Tb, SWl}, {2 * SWl, 1}, {Tb, 2 * SWl},
+                                     SWl),
+                          nd_dense(rs.moe_sh_act.ptr(), {Tb, SWl}), ACL_FLOAT16))
+                return fail(rs, "moe shared mul T");
+            if (!matmul_run(rs, st, ws, mw.sd, rs.moe_sh_act.ptr(), rs.moe_sd_out.ptr(), Tb))
+                return false;
+            if (!op_mul_v(st, ws, nd_dense(rs.moe_sd_out.ptr(), {Tb, Hn}),
+                          nd_strided(rs.moe_sgin_sig_f16.ptr(), {Tb, 1}, {16, 1}, {Tb, 16}, 0),
+                          nd_dense(rs.moe_shared_scaled.ptr(), {Tb, Hn}), ACL_FLOAT16))
+                return fail(rs, "moe shared scale T");
+            prof_mark(rs, st, 19, pprev);  // moe shared expert
+            if (do_hccl_ovl) {
+                if (!tp.wait_comm(r, st)) return fail(rs, "wait_comm(moe routed T)");
+                if (!tp.allreduce_sum_fp16(r, rs.moe_shared_scaled.ptr(), rs.y_send.ptr(),
+                                           static_cast<uint64_t>(Hn) * static_cast<uint64_t>(Tb), st))
+                    return fail(rs, "allreduce(moe shared T)");
+                if (!op_add(st, ws, rs.y_recv.ptr(), rs.y_send.ptr(), rs.y_recv.ptr(),
+                            {Tb, Hn}, ACL_FLOAT16))
+                    return fail(rs, "moe add ar(routed+shared) T");
+                prof_mark(rs, st, 21, pprev);
+                return true;
+            }
+            if (!op_add(st, ws, rs.moe_routed_sum_f16.ptr(), rs.moe_shared_scaled.ptr(), out_ptr,
+                        {Tb, Hn}, ACL_FLOAT16))
+                return fail(rs, "moe add routed+shared T");
+            prof_mark(rs, st, 21, pprev);  // moe combine
+        }
     }
     if (nchunks == 2) {
         if (!op_add(st, ws, rs.moe_chunk_a.ptr(), rs.moe_chunk_b.ptr(), rs.y_send.ptr(),
@@ -4792,6 +5183,23 @@ void DeviceQwen4Executor::Impl::fill_rope_host(int pos, uint16_t* dst) {
         dst[static_cast<size_t>(i + half) * hd + i] = f2h(-sn);
         dst[static_cast<size_t>(i) * hd + (i + half)] = f2h(sn);
         dst[static_cast<size_t>(i + half) * hd + (i + half)] = f2h(cs);
+    }
+}
+
+void DeviceQwen4Executor::Impl::fill_rope_cs_host(int pos, uint16_t* dst) {
+    const int half = rope_dim / 2;
+    if (pos >= 0 && pos < max_seq) {
+        const size_t base = static_cast<size_t>(pos) * static_cast<size_t>(half);
+        std::memcpy(dst, rope_cos_tbl.data() + base, static_cast<size_t>(half) * 2u);
+        std::memcpy(dst + half, rope_sin_tbl.data() + base, static_cast<size_t>(half) * 2u);
+        return;
+    }
+    for (int i = 0; i < half; ++i) {
+        const float inv = std::pow(
+            cfg.rope_theta, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
+        const float ang = static_cast<float>(pos) * inv;
+        dst[i] = f2h(std::cos(ang));
+        dst[half + i] = f2h(std::sin(ang));
     }
 }
 
@@ -4884,9 +5292,13 @@ void DeviceQwen4Executor::Impl::prepare_batch_host(const std::vector<int>& ids, 
         const int token = ids[static_cast<size_t>(t)];
         const int pos = pos0 + t;
         fill_embed_slot_pos(0, pos, token, embed_host.data() + static_cast<size_t>(t) * static_cast<size_t>(W));
-        fill_rope_host(pos, rope_host.data() +
-                                static_cast<size_t>(t) * static_cast<size_t>(hd_q) *
-                                    static_cast<size_t>(hd_q));
+        fill_rope_cs_host(pos, rope_cs_host.data() + static_cast<size_t>(t) * 64u);
+        if (!(qm_fused_env_enabled() && G_q == 8 && nkv_local == 1 && hd_q == 256 &&
+              rope_dim == 64)) {
+            fill_rope_host(pos, rope_host.data() +
+                                    static_cast<size_t>(t) * static_cast<size_t>(hd_q) *
+                                        static_cast<size_t>(hd_q));
+        }
         const int upto = (pos < Sm_eff) ? pos : Sm_eff - 1;
         float* mask_dst = attn_mask_host.data() +
                           static_cast<size_t>(t) * static_cast<size_t>(G_q) *
@@ -5908,111 +6320,124 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
     double pprev = rs.profile ? now_ms() : 0.0;
     if (!matmul_run(rs, st, ws, gw.qkvz, x, rs.gdn_qkvz_out.ptr(), R)) return false;
     if (!matmul_run(rs, st, ws, gw.ba, x, rs.gdn_ba_out.ptr(), R)) return false;
-    // Phase 7b: compact the first C_conv_l channels of all rows with one
-    // strided Muls (input view [R,Cc] stride {Nqkv,1} over gdn_qkvz_out).
-    if (!op_muls_v(st, ws,
-                   nd_strided(rs.gdn_qkvz_out.ptr(), {static_cast<int64_t>(R), Cc},
-                              {Nqkv, 1}, {static_cast<int64_t>(R), Nqkv}, 0),
-                   1.0f, nd_dense(rs.gdn_conv_in.ptr(), {static_cast<int64_t>(R), Cc}),
-                   ACL_FLOAT16))
-        return fail(rs, "gdn conv input compact rows");
-    // Conv: eager generic mode runs one multi-token launch (seq_len=steps).
-    // Core-2 verify/alt mode runs one launch per step (B=G, seq_len=1) -- bit
-    // identical to seq_len=2 (T-33 probe) -- and after step 0 gathers each
-    // group's post-token-0 conv state into alt_gconv[layer][g] with the staged
-    // group_slots_i32 dynamic index.
-    if (alt_mode) {
-        const int64_t G64 = G, R64 = R, Cc64 = Cc;
-        for (int t = 0; t < steps; ++t) {
-            // Phase 8-B: one strided-input compact for all G step rows.
-            if (!op_muls_v(st, ws,
-                           nd_strided(rs.gdn_conv_in.ptr(), {G64, Cc64},
-                                      {static_cast<int64_t>(steps) * Cc, 1}, {R64, Cc64},
-                                      static_cast<int64_t>(t) * Cc),
-                           1.0f, nd_dense(rs.gdn_step_conv_in.ptr(), {G64, Cc64}),
-                           ACL_FLOAT16))
-                return fail(rs, "gdn alt conv in compact");
-            if (!op_causal_conv1d_v310(
-                    st, ws, rs.gdn_step_conv_in.ptr(), gw.conv_w.ptr(), nullptr,
-                    rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
-                    static_cast<int32_t*>(rs.gconv_idx_slot_i32.ptr()) +
-                        static_cast<int64_t>(t) * G,
-                    rs.gdn_step_conv_out.ptr(), G, 1, Cc, 4, rs.slots, /*state_len=*/4, 1, -1))
-                return fail(rs, "causal_conv1d_v310 alt step");
-            // Phase 8-B: one strided-output writeback into gdn_conv_out [R,Cc].
-            if (!op_muls_v(st, ws,
-                           nd_dense(rs.gdn_step_conv_out.ptr(), {G64, Cc64}), 1.0f,
-                           nd_strided(rs.gdn_conv_out.ptr(), {G64, Cc64},
-                                      {static_cast<int64_t>(steps) * Cc, 1}, {R64, Cc64},
-                                      static_cast<int64_t>(t) * Cc),
-                           ACL_FLOAT16))
-                return fail(rs, "gdn alt conv out writeback");
-            if (t < steps - 1) {
-                double a0 = rs.profile ? now_ms() : 0.0;
-                if (!op_index_select_rows(
-                        st, ws, rs.gconv_state[static_cast<size_t>(gidx)].ptr(), rs.slots,
-                        static_cast<int64_t>(4) * Cc, ACL_FLOAT16, rs.group_slots_i32.ptr(),
-                        G,
-                        off16(rs.alt_gconv[static_cast<size_t>(gidx)].ptr(),
-                              static_cast<int64_t>(t) * G * 4 * Cc)))
-                    return fail(rs, "alt conv state gather");
-                prof_mark(rs, st, 17, a0);
-            }
-        }
-    } else {
-        // One multi-token conv launch: gdn_conv_in is slot-major [R, Cc] which
-        // is contiguous [G, steps, Cc]; the staged cache-index buffer's first G
-        // entries (step t=0 slice) hold slot_g in group order.
-        if (!op_causal_conv1d_v310(st, ws, rs.gdn_conv_in.ptr(), gw.conv_w.ptr(), nullptr,
+    const bool fused_gdn = ensure_gdn_fused(rs) && nk_l == 8 && nv_l == 16 && dh == 128 && Cc == 4096;
+    if (alt_mode && fused_gdn && G <= 16 && steps <= 8) {
+        if (!launch_gdn_conv1d_alt(rs.gdn_conv_alt_fn, st, rs.gdn_qkvz_out.ptr(),
+                                   gw.conv_w.ptr(),
                                    rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
-                                   rs.gconv_idx_slot_i32.ptr(), rs.gdn_conv_out.ptr(), G,
-                                   steps, Cc, 4, rs.slots, /*state_len=*/4, 1, -1))
+                                   rs.group_slots_i32.ptr(), rs.gdn_conv_out.ptr(),
+                                   rs.alt_gconv[static_cast<size_t>(gidx)].ptr(),
+                                   G, steps, Nqkv, rs.slots))
+            return fail(rs, "gdn_conv1d_alt_f16 rows");
+    } else if (!alt_mode && fused_gdn && G == 1 && steps >= 32) {
+        const int64_t slot0 = std::max(0, std::min(rs.slots - 1, rs.wy_slots[0]));
+        if (!launch_gdn_conv1d_prefill(rs.gdn_conv_pf_fn, st, rs.gdn_qkvz_out.ptr(),
+                                       gw.conv_w.ptr(),
+                                       rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
+                                       rs.gdn_conv_out.ptr(), steps, slot0, Nqkv))
+            return fail(rs, "gdn_conv1d_prefill_f16 rows");
+    } else {
+        if (!op_muls_v(st, ws,
+                       nd_strided(rs.gdn_qkvz_out.ptr(), {static_cast<int64_t>(R), Cc},
+                                  {Nqkv, 1}, {static_cast<int64_t>(R), Nqkv}, 0),
+                       1.0f, nd_dense(rs.gdn_conv_in.ptr(), {static_cast<int64_t>(R), Cc}),
+                       ACL_FLOAT16))
+            return fail(rs, "gdn conv input compact rows");
+        if (alt_mode) {
+            const int64_t G64 = G, R64 = R, Cc64 = Cc;
+            for (int t = 0; t < steps; ++t) {
+                if (!op_muls_v(st, ws,
+                               nd_strided(rs.gdn_conv_in.ptr(), {G64, Cc64},
+                                          {static_cast<int64_t>(steps) * Cc, 1}, {R64, Cc64},
+                                          static_cast<int64_t>(t) * Cc),
+                               1.0f, nd_dense(rs.gdn_step_conv_in.ptr(), {G64, Cc64}),
+                               ACL_FLOAT16))
+                    return fail(rs, "gdn alt conv in compact");
+                if (!op_causal_conv1d_v310(
+                        st, ws, rs.gdn_step_conv_in.ptr(), gw.conv_w.ptr(), nullptr,
+                        rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
+                        static_cast<int32_t*>(rs.gconv_idx_slot_i32.ptr()) +
+                            static_cast<int64_t>(t) * G,
+                        rs.gdn_step_conv_out.ptr(), G, 1, Cc, 4, rs.slots, /*state_len=*/4, 1, -1))
+                    return fail(rs, "causal_conv1d_v310 alt step");
+                if (!op_muls_v(st, ws,
+                               nd_dense(rs.gdn_step_conv_out.ptr(), {G64, Cc64}), 1.0f,
+                               nd_strided(rs.gdn_conv_out.ptr(), {G64, Cc64},
+                                          {static_cast<int64_t>(steps) * Cc, 1}, {R64, Cc64},
+                                          static_cast<int64_t>(t) * Cc),
+                               ACL_FLOAT16))
+                    return fail(rs, "gdn alt conv out writeback");
+                if (t < steps - 1) {
+                    double a0 = rs.profile ? now_ms() : 0.0;
+                    if (!op_index_select_rows(
+                            st, ws, rs.gconv_state[static_cast<size_t>(gidx)].ptr(), rs.slots,
+                            static_cast<int64_t>(4) * Cc, ACL_FLOAT16, rs.group_slots_i32.ptr(),
+                            G,
+                            off16(rs.alt_gconv[static_cast<size_t>(gidx)].ptr(),
+                                  static_cast<int64_t>(t) * G * 4 * Cc)))
+                        return fail(rs, "alt conv state gather");
+                    prof_mark(rs, st, 17, a0);
+                }
+            }
+        } else if (!op_causal_conv1d_v310(st, ws, rs.gdn_conv_in.ptr(), gw.conv_w.ptr(), nullptr,
+                                          rs.gconv_state[static_cast<size_t>(gidx)].ptr(),
+                                          rs.gconv_idx_slot_i32.ptr(), rs.gdn_conv_out.ptr(), G,
+                                          steps, Cc, 4, rs.slots, /*state_len=*/4, 1, -1))
             return fail(rs, "causal_conv1d_v310 rows");
     }
     prof_mark(rs, st, 14, pprev);  // gdn conv (+ alt conv snapshot)
-    // Phase 7b: compact q/k/v (conv output) and z (qkvz projection) for all
-    // rows via strided views.
-    {
-        const int64_t R64 = R;
-        if (!op_muls_v(st, ws,
-                       nd_strided(rs.gdn_conv_out.ptr(), {R64, kd_l}, {Cc, 1}, {R64, Cc}, 0),
-                       1.0f, nd_dense(rs.gdn_bq.ptr(), {R64, kd_l}), ACL_FLOAT16) ||
-            !op_muls_v(st, ws,
-                       nd_strided(rs.gdn_conv_out.ptr(), {R64, kd_l}, {Cc, 1}, {R64, Cc}, kd_l),
-                       1.0f, nd_dense(rs.gdn_bk.ptr(), {R64, kd_l}), ACL_FLOAT16) ||
-            !op_muls_v(st, ws,
-                       nd_strided(rs.gdn_conv_out.ptr(), {R64, vd_l}, {Cc, 1}, {R64, Cc},
-                                  2 * kd_l),
-                       1.0f, nd_dense(rs.gdn_bv.ptr(), {R64, vd_l}), ACL_FLOAT16))
-            return fail(rs, "gdn compact qkvz rows");
-    }
-    // Phase 7b: batched RMSNorm over all rows/heads (bit-exact per t38).
-    if (!rmsnorm_run(rs, st, ws, rs.gdn_bq.ptr(), rs.gdn_l2_gamma.ptr(), rs.gdn_l2q.ptr(),
-                     static_cast<int64_t>(R) * nk_l, dh, 1e-6 / static_cast<double>(dh)))
-        return false;
-    if (!rmsnorm_run(rs, st, ws, rs.gdn_bk.ptr(), rs.gdn_l2_gamma.ptr(), rs.gdn_l2k.ptr(),
-                     static_cast<int64_t>(R) * nk_l, dh, 1e-6 / static_cast<double>(dh)))
-        return false;
-    // Phase 7b: batched gate b/a (strided slices of [R,2*nv_l] ba_out).
-    {
-        const int64_t R64 = R;
-        if (!op_cast_v(st, ws,
-                       nd_strided(rs.gdn_ba_out.ptr(), {R64, nv_l}, {2 * nv_l, 1},
-                                  {R64, 2 * nv_l}, nv_l),
-                       ACL_FLOAT16, nd_dense(rs.gate_a_f32.ptr(), {R64, nv_l}), ACL_FLOAT) ||
-            !op_add_v(st, ws, nd_dense(rs.gate_a_f32.ptr(), {R64, nv_l}),
-                      nd_dense(gw.dt_bias.ptr(), {1, nv_l}),
-                      nd_dense(rs.gate_b_f32.ptr(), {R64, nv_l}), ACL_FLOAT) ||
-            !op_softplus(st, ws, rs.gate_b_f32.ptr(), rs.gate_c_f32.ptr(), {R64, nv_l},
-                         ACL_FLOAT) ||
-            !op_mul_v(st, ws, nd_dense(rs.gate_c_f32.ptr(), {R64, nv_l}),
-                      nd_dense(gw.ssm_a.ptr(), {1, nv_l}),
-                      nd_dense(rs.gate_d_f32.ptr(), {R64, nv_l}), ACL_FLOAT) ||
-            !op_sigmoid_v(st, ws,
-                          nd_strided(rs.gdn_ba_out.ptr(), {R64, nv_l}, {2 * nv_l, 1},
-                                     {R64, 2 * nv_l}, 0),
-                          nd_dense(rs.gate_beta_f16.ptr(), {R64, nv_l}), ACL_FLOAT16))
-            return fail(rs, "gdn gate rows");
+    if (fused_gdn) {
+        if (!launch_gdn_split_l2norm(rs.gdn_split_fn, st, rs.gdn_conv_out.ptr(), rs.gdn_l2q.ptr(),
+                                     rs.gdn_l2k.ptr(), rs.gdn_bv.ptr(), R))
+            return fail(rs, "gdn_split_l2norm_f16 rows");
+        if (!launch_gdn_gate_ba(rs.gdn_gate_fn, st, rs.gdn_ba_out.ptr(), gw.dt_bias.ptr(),
+                                gw.ssm_a.ptr(), rs.gate_d_f32.ptr(), rs.gate_beta_f16.ptr(), R))
+            return fail(rs, "gdn_gate_ba_f16 rows");
+    } else {
+        // Phase 7b: compact q/k/v (conv output) and z (qkvz projection) for all
+        // rows via strided views.
+        {
+            const int64_t R64 = R;
+            if (!op_muls_v(st, ws,
+                           nd_strided(rs.gdn_conv_out.ptr(), {R64, kd_l}, {Cc, 1}, {R64, Cc}, 0),
+                           1.0f, nd_dense(rs.gdn_bq.ptr(), {R64, kd_l}), ACL_FLOAT16) ||
+                !op_muls_v(st, ws,
+                           nd_strided(rs.gdn_conv_out.ptr(), {R64, kd_l}, {Cc, 1}, {R64, Cc}, kd_l),
+                           1.0f, nd_dense(rs.gdn_bk.ptr(), {R64, kd_l}), ACL_FLOAT16) ||
+                !op_muls_v(st, ws,
+                           nd_strided(rs.gdn_conv_out.ptr(), {R64, vd_l}, {Cc, 1}, {R64, Cc},
+                                      2 * kd_l),
+                           1.0f, nd_dense(rs.gdn_bv.ptr(), {R64, vd_l}), ACL_FLOAT16))
+                return fail(rs, "gdn compact qkvz rows");
+        }
+        // Phase 7b: batched RMSNorm over all rows/heads (bit-exact per t38).
+        if (!rmsnorm_run(rs, st, ws, rs.gdn_bq.ptr(), rs.gdn_l2_gamma.ptr(), rs.gdn_l2q.ptr(),
+                         static_cast<int64_t>(R) * nk_l, dh, 1e-6 / static_cast<double>(dh)))
+            return false;
+        if (!rmsnorm_run(rs, st, ws, rs.gdn_bk.ptr(), rs.gdn_l2_gamma.ptr(), rs.gdn_l2k.ptr(),
+                         static_cast<int64_t>(R) * nk_l, dh, 1e-6 / static_cast<double>(dh)))
+            return false;
+        // Phase 7b: batched gate b/a (strided slices of [R,2*nv_l] ba_out).
+        {
+            const int64_t R64 = R;
+            if (!op_cast_v(st, ws,
+                           nd_strided(rs.gdn_ba_out.ptr(), {R64, nv_l}, {2 * nv_l, 1},
+                                      {R64, 2 * nv_l}, nv_l),
+                           ACL_FLOAT16, nd_dense(rs.gate_a_f32.ptr(), {R64, nv_l}), ACL_FLOAT) ||
+                !op_add_v(st, ws, nd_dense(rs.gate_a_f32.ptr(), {R64, nv_l}),
+                          nd_dense(gw.dt_bias.ptr(), {1, nv_l}),
+                          nd_dense(rs.gate_b_f32.ptr(), {R64, nv_l}), ACL_FLOAT) ||
+                !op_softplus(st, ws, rs.gate_b_f32.ptr(), rs.gate_c_f32.ptr(), {R64, nv_l},
+                             ACL_FLOAT) ||
+                !op_mul_v(st, ws, nd_dense(rs.gate_c_f32.ptr(), {R64, nv_l}),
+                          nd_dense(gw.ssm_a.ptr(), {1, nv_l}),
+                          nd_dense(rs.gate_d_f32.ptr(), {R64, nv_l}), ACL_FLOAT) ||
+                !op_sigmoid_v(st, ws,
+                              nd_strided(rs.gdn_ba_out.ptr(), {R64, nv_l}, {2 * nv_l, 1},
+                                         {R64, 2 * nv_l}, 0),
+                              nd_dense(rs.gate_beta_f16.ptr(), {R64, nv_l}), ACL_FLOAT16))
+                return fail(rs, "gdn gate rows");
+        }
     }
     prof_mark(rs, st, 16, pprev);  // gdn prep (compact/norm/gate)
     // recurrent: advance the delta-rule state token by token (t = 0..steps-1)
@@ -6026,6 +6451,7 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
         }
         return kMaxBatch;
     }();
+    bool wy_o_transposed = false;
     if (steps == 1) {
         // Slot-major rows == group order; step-major index t=0 also == slot_g.
         if (!op_recurrent_gdn_v310(
@@ -6034,7 +6460,7 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                 rs.gdn_seq_ones_i32.ptr(), rs.gdn_sidx_slot_i32.ptr(), rs.gate_d_f32.ptr(),
                 nullptr, rs.gdn_o_out.ptr(), G, nk_l, nv_l, dh, rs.slots, G, inv_sqrt_dh))
             return fail(rs, "recurrent_gdn_v310 rows S1");
-    } else if (!alt_mode && kGdnPrefillChunkRows > 1 && G >= 1 && G <= 8 && (G == 1 || (steps >= 64 && CustomOps310::instance().has_gdn_wy_v310()))) {
+    } else if (!alt_mode && kGdnPrefillChunkRows > 1 && G >= 1 && G <= 16 && (G == 1 || (steps >= 64 && CustomOps310::instance().has_gdn_wy_v310()))) {
         static const bool kGdnWyPrefill = []() {
             const char* e = std::getenv("PROTO_GDN_WY_PREFILL");
             return !(e && e[0] == '0');
@@ -6107,14 +6533,18 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                                              rs.gdn_wy_gk.ptr(), rs.gdn_wy_o.ptr(),
                                              1, T_wy, nk_l, nv_l, dh, inv_sqrt_dh, kWyChunk))
                     return fail(rs, "chunk_gdn_fwd_o_v310");
-                // Transpose o [1, nv_l, T_wy, dh] -> [T_wy, nv_l, dh] into gdn_o_out
-                if (!op_muls_v(st, ws,
-                               nd_strided(rs.gdn_wy_o.ptr(), {T_wy, nv_l, dh},
-                                          {dh, T_wy * dh, 1}, {nv_l, T_wy, dh}, 0),
-                               1.0f, nd_dense(off16(rs.gdn_o_out.ptr(), ro*vd_l), {T_wy, nv_l, dh}),
-                               ACL_FLOAT16))
-                    return fail(rs, "gdn wy out transpose");
                 const int rem = static_cast<int>(steps - T_wy);
+                if (G == 1 && rem == 0 && fused_gdn) {
+                    wy_o_transposed = true;
+                } else {
+                    // Transpose o [1, nv_l, T_wy, dh] -> [T_wy, nv_l, dh] into gdn_o_out
+                    if (!op_muls_v(st, ws,
+                                   nd_strided(rs.gdn_wy_o.ptr(), {T_wy, nv_l, dh},
+                                              {dh, T_wy * dh, 1}, {nv_l, T_wy, dh}, 0),
+                                   1.0f, nd_dense(off16(rs.gdn_o_out.ptr(), ro*vd_l), {T_wy, nv_l, dh}),
+                                   ACL_FLOAT16))
+                        return fail(rs, "gdn wy out transpose");
+                }
                 bool tail_wy_ok = false;
                 if (rem >= 16) {
                     if (!rs.gdn_wy_tail_ready) {
@@ -6348,7 +6778,14 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                 return fail(rs, "recurrent_gdn_v310 rows G1");
             if (alt_mode && t == 0) {
                 double a0 = rs.profile ? now_ms() : 0.0;
-                if (!op_index_select_rows(
+                if (fused_gdn && G <= 16 && nv_l == 16 && dh == 128) {
+                    if (!launch_gdn_alt_snap(rs.gdn_snap_fn, st,
+                                             rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                                             rs.group_slots_i32.ptr(),
+                                             rs.alt_gdn[static_cast<size_t>(gidx)].ptr(), G,
+                                             rs.slots))
+                        return fail(rs, "gdn_alt_snap_f16 G1");
+                } else if (!op_index_select_rows(
                         st, ws, rs.gdn_state[static_cast<size_t>(gidx)].ptr(), rs.slots,
                         gdn_state_elems, ACL_FLOAT16, rs.group_slots_i32.ptr(), G,
                         rs.alt_gdn[static_cast<size_t>(gidx)].ptr()))
@@ -6404,7 +6841,16 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                     return fail(rs, "recurrent_gdn_v310 rows GM");
                 if (alt_mode && t < steps - 1) {
                     double a0 = rs.profile ? now_ms() : 0.0;
-                    if (!op_index_select_rows(
+                    if (fused_gdn && G <= 16 && nv_l == 16 && dh == 128) {
+                        if (!launch_gdn_alt_snap(
+                                rs.gdn_snap_fn, st,
+                                rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                                rs.group_slots_i32.ptr(),
+                                off16(rs.alt_gdn[static_cast<size_t>(gidx)].ptr(),
+                                      static_cast<int64_t>(t) * G * gdn_state_elems),
+                                G, rs.slots))
+                            return fail(rs, "gdn_alt_snap_f16 GM");
+                    } else if (!op_index_select_rows(
                             st, ws, rs.gdn_state[static_cast<size_t>(gidx)].ptr(), rs.slots,
                             gdn_state_elems, ACL_FLOAT16, rs.group_slots_i32.ptr(), G,
                             off16(rs.alt_gdn[static_cast<size_t>(gidx)].ptr(),
@@ -6458,7 +6904,16 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
                     return fail(rs, "recurrent_gdn_v310 rows GM");
                 if (alt_mode && t < steps - 1) {
                     double a0 = rs.profile ? now_ms() : 0.0;
-                    if (!op_index_select_rows(
+                    if (fused_gdn && G <= 16 && nv_l == 16 && dh == 128) {
+                        if (!launch_gdn_alt_snap(
+                                rs.gdn_snap_fn, st,
+                                rs.gdn_state[static_cast<size_t>(gidx)].ptr(),
+                                rs.group_slots_i32.ptr(),
+                                off16(rs.alt_gdn[static_cast<size_t>(gidx)].ptr(),
+                                      static_cast<int64_t>(t) * G * gdn_state_elems),
+                                G, rs.slots))
+                            return fail(rs, "gdn_alt_snap_f16 GM");
+                    } else if (!op_index_select_rows(
                             st, ws, rs.gdn_state[static_cast<size_t>(gidx)].ptr(), rs.slots,
                             gdn_state_elems, ACL_FLOAT16, rs.group_slots_i32.ptr(), G,
                             off16(rs.alt_gdn[static_cast<size_t>(gidx)].ptr(),
@@ -6480,18 +6935,32 @@ bool DeviceQwen4Executor::Impl::gdn_forward_rows(RankState& rs, int r, int gidx,
         }
     }
     prof_mark(rs, st, 15, pprev);  // gdn recurrent (+ alt gdn snapshot)
-    // Phase 7b: batched o_norm RMSNorm over all rows/heads.
-    if (!rmsnorm_run(rs, st, ws, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(), rs.gdn_rn.ptr(),
-                     static_cast<int64_t>(R) * nv_l, dh, rms_eps))
-        return false;
-    if (!op_sigmoid_v(st, ws,
-                      nd_strided(rs.gdn_qkvz_out.ptr(), {static_cast<int64_t>(R), vd_l},
-                                 {Nqkv, 1}, {static_cast<int64_t>(R), Nqkv}, 2 * kd_l + vd_l),
-                      nd_dense(rs.gdn_zsig.ptr(), {static_cast<int64_t>(R), vd_l}), ACL_FLOAT16))
-        return fail(rs, "op_sigmoid(gdn z rows)");
-    if (!op_mul(st, ws, rs.gdn_rn.ptr(), rs.gdn_zsig.ptr(), rs.gdn_gs.ptr(), {R, vd_l},
-                {R, vd_l}, {R, vd_l}, ACL_FLOAT16))
-        return fail(rs, "op_mul(gdn gated rows)");
+    if (fused_gdn) {
+        if (wy_o_transposed) {
+            if (!launch_gdn_out_norm_z(rs.gdn_out_tr_fn, st, rs.gdn_wy_o.ptr(), gw.ssm_norm.ptr(),
+                                       rs.gdn_qkvz_out.ptr(), rs.gdn_gs.ptr(), R, Nqkv,
+                                       2 * kd_l + vd_l, static_cast<float>(rms_eps)))
+                return fail(rs, "gdn_out_norm_z_transposed_f16 rows");
+        } else {
+            if (!launch_gdn_out_norm_z(rs.gdn_out_fn, st, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(),
+                                       rs.gdn_qkvz_out.ptr(), rs.gdn_gs.ptr(), R, Nqkv,
+                                       2 * kd_l + vd_l, static_cast<float>(rms_eps)))
+                return fail(rs, "gdn_out_norm_z_f16 rows");
+        }
+    } else {
+        // Phase 7b: batched o_norm RMSNorm over all rows/heads.
+        if (!rmsnorm_run(rs, st, ws, rs.gdn_o_out.ptr(), gw.ssm_norm.ptr(), rs.gdn_rn.ptr(),
+                         static_cast<int64_t>(R) * nv_l, dh, rms_eps))
+            return false;
+        if (!op_sigmoid_v(st, ws,
+                          nd_strided(rs.gdn_qkvz_out.ptr(), {static_cast<int64_t>(R), vd_l},
+                                     {Nqkv, 1}, {static_cast<int64_t>(R), Nqkv}, 2 * kd_l + vd_l),
+                          nd_dense(rs.gdn_zsig.ptr(), {static_cast<int64_t>(R), vd_l}), ACL_FLOAT16))
+            return fail(rs, "op_sigmoid(gdn z rows)");
+        if (!op_mul(st, ws, rs.gdn_rn.ptr(), rs.gdn_zsig.ptr(), rs.gdn_gs.ptr(), {R, vd_l},
+                    {R, vd_l}, {R, vd_l}, ACL_FLOAT16))
+            return fail(rs, "op_mul(gdn gated rows)");
+    }
     if (!matmul_run(rs, st, ws, gw.sout, rs.gdn_gs.ptr(), rs.y_send.ptr(), R)) return false;
     if (!tp.allreduce_sum_fp16(r, rs.y_send.ptr(), rs.y_recv.ptr(),
                                static_cast<uint64_t>(H) * static_cast<uint64_t>(R), st))
@@ -6513,42 +6982,58 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
     double pprev = rs.profile ? now_ms() : 0.0;
     if (!matmul_run(rs, st, ws, qw.qkv, x, rs.qkv_out.ptr(), R)) return false;
     const int64_t R64 = R;
-    // Phase 7b: compact q/k slices with strided Muls, batched RMSNorm over
-    // R*nq_l / R*nkv_l rows, and one BMM for q rope + one for k rope.
-    if (!op_muls_v(st, ws,
-                   nd_strided(rs.qkv_out.ptr(), {R64, qdim_l}, {Nqkv, 1}, {R64, Nqkv}, 0),
-                   1.0f, nd_dense(rs.q_norm_in.ptr(), {R64, qdim_l}), ACL_FLOAT16) ||
-        !op_muls_v(st, ws,
-                   nd_strided(rs.qkv_out.ptr(), {R64, kvdim_l}, {Nqkv, 1}, {R64, Nqkv},
-                              2 * qdim_l),
-                   1.0f, nd_dense(rs.k_norm_in.ptr(), {R64, kvdim_l}), ACL_FLOAT16))
-        return fail(rs, "qsa compact qk rows");
-    if (!rmsnorm_run(rs, st, ws, rs.q_norm_in.ptr(), qw.q_norm.ptr(), rs.q_norm_b.ptr(),
-                     R64 * nq_l, hd, rms_eps))
-        return false;
-    if (!rmsnorm_run(rs, st, ws, rs.k_norm_in.ptr(), qw.k_norm.ptr(), rs.k_norm_b.ptr(),
-                     R64 * nkv_l, hd, rms_eps))
-        return false;
-    if (!op_bmm(st, ws, rs.q_norm_b.ptr(), rs.rope_mat.ptr(), rs.q_rope_b.ptr(), R, nq_l, hd,
-                hd, false, ACL_FLOAT16))
-        return fail(rs, "bmm(rope q rows)");
-    if (!op_bmm(st, ws, rs.k_norm_b.ptr(), rs.rope_mat.ptr(), rs.k_rope_b.ptr(), R, nkv_l, hd,
-                hd, false, ACL_FLOAT16))
-        return fail(rs, "bmm(rope k rows)");
-    prof_mark(rs, st, 11, pprev);  // qsa dense: qkv/norm/rope
+    const bool fused_qm = ensure_qm_fused(rs) && nq_l == 8 && nkv_l == 1 && hd == 256 &&
+                          rope_dim == 64 && Nqkv == 4608;
     const std::vector<int64_t> kv_var_dims = {nkv_l, nslots, max_seq, hd};
-    if (!kv_scatter_maybe_i8(st, ws, rs.kv_i8, rs.kv_q_i8_tmp, rs.kv_s_f32_tmp, rs.kv_s_f16_tmp,
-                             kvk, rs.cur_kv_ks, kv_var_dims, rs.kv_idx_i32.ptr(),
-                             {static_cast<int64_t>(R) * nkv_l, 3}, rs.k_rope_b.ptr(),
-                             static_cast<int64_t>(R) * nkv_l, hd))
-        return fail(rs, "scatter kv k rows");
-    // Phase 7b: compact all V rows (strided slice of qkv_out) and scatter
-    // them in one batched update (same dynamic slot/head/pos index buffer).
-    if (!op_muls_v(st, ws,
-                   nd_strided(rs.qkv_out.ptr(), {R64, kvdim_l}, {Nqkv, 1}, {R64, Nqkv},
-                              2 * qdim_l + kvdim_l),
-                   1.0f, nd_dense(rs.v_scatter_b.ptr(), {R64, kvdim_l}), ACL_FLOAT16))
-        return fail(rs, "qsa compact v rows");
+    if (fused_qm) {
+        if (!launch_qsa_qknorm_rope(rs.qsa_qkn_fn, st, rs.qkv_out.ptr(), qw.q_norm.ptr(),
+                                    qw.k_norm.ptr(), rs.rope_cs.ptr(), rs.q_rope_b.ptr(),
+                                    rs.k_rope_b.ptr(), rs.v_scatter_b.ptr(), R64,
+                                    static_cast<float>(rms_eps)))
+            return fail(rs, "qsa_qknorm_rope_f16 rows");
+        prof_mark(rs, st, 11, pprev);  // qsa dense: qkv/norm/rope
+        if (!kv_scatter_maybe_i8(st, ws, rs.kv_i8, rs.kv_q_i8_tmp, rs.kv_s_f32_tmp, rs.kv_s_f16_tmp,
+                                 kvk, rs.cur_kv_ks, kv_var_dims, rs.kv_idx_i32.ptr(),
+                                 {static_cast<int64_t>(R) * nkv_l, 3}, rs.k_rope_b.ptr(),
+                                 static_cast<int64_t>(R) * nkv_l, hd))
+            return fail(rs, "scatter kv k rows");
+    } else {
+        // Phase 7b: compact q/k slices with strided Muls, batched RMSNorm over
+        // R*nq_l / R*nkv_l rows, and one BMM for q rope + one for k rope.
+        if (!op_muls_v(st, ws,
+                       nd_strided(rs.qkv_out.ptr(), {R64, qdim_l}, {Nqkv, 1}, {R64, Nqkv}, 0),
+                       1.0f, nd_dense(rs.q_norm_in.ptr(), {R64, qdim_l}), ACL_FLOAT16) ||
+            !op_muls_v(st, ws,
+                       nd_strided(rs.qkv_out.ptr(), {R64, kvdim_l}, {Nqkv, 1}, {R64, Nqkv},
+                                  2 * qdim_l),
+                       1.0f, nd_dense(rs.k_norm_in.ptr(), {R64, kvdim_l}), ACL_FLOAT16))
+            return fail(rs, "qsa compact qk rows");
+        if (!rmsnorm_run(rs, st, ws, rs.q_norm_in.ptr(), qw.q_norm.ptr(), rs.q_norm_b.ptr(),
+                         R64 * nq_l, hd, rms_eps))
+            return false;
+        if (!rmsnorm_run(rs, st, ws, rs.k_norm_in.ptr(), qw.k_norm.ptr(), rs.k_norm_b.ptr(),
+                         R64 * nkv_l, hd, rms_eps))
+            return false;
+        if (!op_bmm(st, ws, rs.q_norm_b.ptr(), rs.rope_mat.ptr(), rs.q_rope_b.ptr(), R, nq_l, hd,
+                    hd, false, ACL_FLOAT16))
+            return fail(rs, "bmm(rope q rows)");
+        if (!op_bmm(st, ws, rs.k_norm_b.ptr(), rs.rope_mat.ptr(), rs.k_rope_b.ptr(), R, nkv_l, hd,
+                    hd, false, ACL_FLOAT16))
+            return fail(rs, "bmm(rope k rows)");
+        prof_mark(rs, st, 11, pprev);  // qsa dense: qkv/norm/rope
+        if (!kv_scatter_maybe_i8(st, ws, rs.kv_i8, rs.kv_q_i8_tmp, rs.kv_s_f32_tmp, rs.kv_s_f16_tmp,
+                                 kvk, rs.cur_kv_ks, kv_var_dims, rs.kv_idx_i32.ptr(),
+                                 {static_cast<int64_t>(R) * nkv_l, 3}, rs.k_rope_b.ptr(),
+                                 static_cast<int64_t>(R) * nkv_l, hd))
+            return fail(rs, "scatter kv k rows");
+        // Phase 7b: compact all V rows (strided slice of qkv_out) and scatter
+        // them in one batched update (same dynamic slot/head/pos index buffer).
+        if (!op_muls_v(st, ws,
+                       nd_strided(rs.qkv_out.ptr(), {R64, kvdim_l}, {Nqkv, 1}, {R64, Nqkv},
+                                  2 * qdim_l + kvdim_l),
+                       1.0f, nd_dense(rs.v_scatter_b.ptr(), {R64, kvdim_l}), ACL_FLOAT16))
+            return fail(rs, "qsa compact v rows");
+    }
     if (!kv_scatter_maybe_i8(st, ws, rs.kv_i8, rs.kv_q_i8_tmp, rs.kv_s_f32_tmp, rs.kv_s_f16_tmp,
                              kvv, rs.cur_kv_vs, kv_var_dims, rs.kv_idx_i32.ptr(),
                              {static_cast<int64_t>(R) * nkv_l, 3}, rs.v_scatter_b.ptr(),
@@ -6560,7 +7045,16 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
     const size_t sc_need = static_cast<size_t>(G) * static_cast<size_t>(steps) *
                            static_cast<size_t>(Gq) * static_cast<size_t>(Sm);
     const bool rows_read_scale = rs.kv_i8 && (nkv_l == 1 && G > 1 && sc_need <= sc_cap && steps <= 8);
-    if (Sm < max_seq) {
+    const bool fused_kv = rs.kv_i8 && nkv_l == 1 && hd == 256 && (Sm % 16 == 0) && G <= 16 &&
+                          ensure_qm_fused(rs);
+    if (fused_kv) {
+        if (!launch_qsa_kv_gather_i8(rs.qsa_kv_fn, st, kvk.ptr(), rs.cur_kv_ks->ptr(), kvv.ptr(),
+                                     rs.cur_kv_vs->ptr(), rs.group_slots_i32.ptr(),
+                                     rs.row_kv_k.ptr(), rs.row_kv_v.ptr(), rs.row_kv_s_tmp.ptr(),
+                                     rs.row_kv_vs_tmp.ptr(), G, Sm, max_seq, nslots,
+                                     rows_read_scale ? 0 : 1))
+            return fail(rs, "qsa_kv_gather_i8_f16 rows");
+    } else if (Sm < max_seq) {
         // Phase 9B (9.4): windowed KV gather — only fetch positions [0, Sm).
         const int64_t kv_src_rows = static_cast<int64_t>(nkv_l) * nslots * max_seq;
         const int64_t n_win = static_cast<int64_t>(nkv_l) * G * Sm;
@@ -6937,16 +7431,22 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
         }
     }
     prof_mark(rs, st, 13, pprev);  // qsa attention chains
-    // Phase 7b: batched gate sigmoid (strided qkv gate slice) + mul.
-    if (!op_sigmoid_v(st, ws,
-                      nd_strided(rs.qkv_out.ptr(), {R64, qdim_l}, {Nqkv, 1}, {R64, Nqkv},
-                                 qdim_l),
-                      nd_dense(rs.qsa_gate_sig.ptr(), {R64, qdim_l}), ACL_FLOAT16))
-        return fail(rs, "op_sigmoid(qsa gate rows)");
-    if (!op_mul_v(st, ws, nd_dense(rs.attn_b.ptr(), {R64, qdim_l}),
-                  nd_dense(rs.qsa_gate_sig.ptr(), {R64, qdim_l}),
-                  nd_dense(rs.attn_gated.ptr(), {R64, qdim_l}), ACL_FLOAT16))
-        return fail(rs, "op_mul(qsa gate rows)");
+    if (fused_qm) {
+        if (!launch_qsa_gate_mul(rs.qsa_gate_fn, st, rs.attn_b.ptr(), rs.qkv_out.ptr(),
+                                 rs.attn_gated.ptr(), R64))
+            return fail(rs, "qsa_gate_mul_f16 rows");
+    } else {
+        // Phase 7b: batched gate sigmoid (strided qkv gate slice) + mul.
+        if (!op_sigmoid_v(st, ws,
+                          nd_strided(rs.qkv_out.ptr(), {R64, qdim_l}, {Nqkv, 1}, {R64, Nqkv},
+                                     qdim_l),
+                          nd_dense(rs.qsa_gate_sig.ptr(), {R64, qdim_l}), ACL_FLOAT16))
+            return fail(rs, "op_sigmoid(qsa gate rows)");
+        if (!op_mul_v(st, ws, nd_dense(rs.attn_b.ptr(), {R64, qdim_l}),
+                      nd_dense(rs.qsa_gate_sig.ptr(), {R64, qdim_l}),
+                      nd_dense(rs.attn_gated.ptr(), {R64, qdim_l}), ACL_FLOAT16))
+            return fail(rs, "op_mul(qsa gate rows)");
+    }
     if (!matmul_run(rs, st, ws, qw.o_proj, rs.attn_gated.ptr(), rs.y_send.ptr(), R))
         return false;
     if (!tp.allreduce_sum_fp16(r, rs.y_send.ptr(), rs.y_recv.ptr(),
@@ -7083,6 +7583,8 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
     const int hd2 = hd_q * hd_q;
     const float neg = -1.0e9f;
     const int R_all = G * steps;
+    const bool skip_rope_mat =
+        qm_fused_env_enabled() && G_q == 8 && nkv_local == 1 && hd_q == 256 && rope_dim == 64;
     #pragma omp parallel for schedule(static) if(R_all >= 32)
     for (int rr = 0; rr < R_all; ++rr) {
         const int g = rr / steps;
@@ -7092,8 +7594,11 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
         const int pos = positions[static_cast<size_t>(rr)];
         fill_embed_slot_pos(slot, pos, token,
                             embed_host.data() + static_cast<size_t>(rr) * static_cast<size_t>(W));
-        fill_rope_host(pos, rope_host.data() + static_cast<size_t>(rr) *
-                                    static_cast<size_t>(hd2));
+        fill_rope_cs_host(pos, rope_cs_host.data() + static_cast<size_t>(rr) * 64u);
+        if (!skip_rope_mat) {
+            fill_rope_host(pos, rope_host.data() + static_cast<size_t>(rr) *
+                                        static_cast<size_t>(hd2));
+        }
         for (int h = 0; h < nkv_local; ++h) {
             int32_t* idx = kv_idx_host.data() +
                            static_cast<size_t>(rr) * static_cast<size_t>(nkv_local) * 3u +
@@ -7102,24 +7607,53 @@ void DeviceQwen4Executor::Impl::prepare_rows_host(const std::vector<int>& slotv,
             idx[1] = slot;
             idx[2] = pos;
         }
-        // Step-major slot index layout for the per-step GDN batches:
-        // index t*G + g = slot_g (the t=0 slice is group-ordered and is
-        // also what the multi-token conv cache-index call consumes).
         const int step_idx = t * G + g;
         gconv_idx_host[static_cast<size_t>(step_idx)] = slot;
         gdn_sidx_host[static_cast<size_t>(step_idx)] = slot;
     }
     if (need_ple && ple_enabled) {
+        const TensorView* ple_table = weights->tensor("per_layer_token_embd.weight");
+        if (!ple_table) {
+            throw std::runtime_error("qwen4_device: missing per_layer_token_embd.weight");
+        }
+        const int kNgramCtx = std::max(8, static_cast<int>(ngram.order));
         for (int g = 0; g < G; ++g) {
             const int slot = slotv[static_cast<size_t>(g)];
-            std::vector<int> hist = slot_seq_ids[static_cast<size_t>(slot)];
+            const auto& base_hist = slot_seq_ids[static_cast<size_t>(slot)];
+            const size_t base_len = base_hist.size();
+            std::vector<int> full_seq(base_len + static_cast<size_t>(steps));
+            if (base_len > 0) {
+                std::memcpy(full_seq.data(), base_hist.data(), base_len * sizeof(int));
+            }
             for (int t = 0; t < steps; ++t) {
+                full_seq[base_len + static_cast<size_t>(t)] =
+                    tokens[static_cast<size_t>(g * steps + t)];
+            }
+            #pragma omp parallel for schedule(static) if(steps >= 32)
+            for (int t = 0; t < steps; ++t) {
+                const size_t cur_len = base_len + static_cast<size_t>(t);
+                const size_t start =
+                    (cur_len > static_cast<size_t>(kNgramCtx))
+                        ? (cur_len - static_cast<size_t>(kNgramCtx))
+                        : 0;
+                std::vector<int> hslice(full_seq.begin() + static_cast<long>(start),
+                                        full_seq.begin() + static_cast<long>(cur_len));
                 const int rr = g * steps + t;
                 const int token = tokens[static_cast<size_t>(rr)];
-                fill_ple_host(token, hist,
-                              ple_emb_host.data() + static_cast<size_t>(rr) *
-                                                       static_cast<size_t>(H));
-                hist.push_back(token);
+                const std::vector<uint64_t> rows = ngram_rows_one(ngram, cfg, token, hslice);
+                uint16_t* ple_dst = ple_emb_host.data() +
+                                    static_cast<size_t>(rr) * static_cast<size_t>(H);
+                thread_local std::vector<float> rowbuf;
+                if (rowbuf.size() < static_cast<size_t>(ple_width))
+                    rowbuf.resize(static_cast<size_t>(ple_width));
+                for (int h = 0; h < ple_heads; ++h) {
+                    ple_table->row_f32_into(static_cast<int64_t>(rows[static_cast<size_t>(h)]),
+                                            rowbuf.data());
+                    for (int d = 0; d < ple_width; ++d) {
+                        ple_dst[static_cast<size_t>(h) * ple_width + d] =
+                            f2h(rowbuf[static_cast<size_t>(d)]);
+                    }
+                }
             }
         }
     }
@@ -7334,7 +7868,7 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
     }
     const int Sm_graph =
         (pair_kv_window > 0 && pair_kv_window < max_seq) ? pair_kv_window : max_seq;
-    const bool valid_pair_g = (G == 2 || G == 4 || G == 8);
+    const bool valid_pair_g = (G == 2 || G == 4 || G == 8 || G == 16);
     const bool use_pair_graph = allow_pair_graph && alt_mode && pair_graph && graph_active &&
                                 valid_pair_g && (steps >= 2 && steps <= 7) &&
                                 (G * (steps - 1) <= kAltMaxSnaps) && max_pos < Sm_graph;
@@ -7354,10 +7888,8 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
     });
     check_errors("pre-rows sync");
     prepare_rows_host(slotv, G, steps, tokens, positions, ple_enabled, Sm_eff);
-    if (alt_mode) {
-        for (int g = 0; g < G; ++g)
-            group_slots_host[static_cast<size_t>(g)] = slotv[static_cast<size_t>(g)];
-    }
+    for (int g = 0; g < G; ++g)
+        group_slots_host[static_cast<size_t>(g)] = slotv[static_cast<size_t>(g)];
     tp.run_all([&](int r) {
         RankState& rs = *ranks[r];
         if (rs.err) return;
@@ -7372,15 +7904,19 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
                 : rs.kv_gather_idx_i32.copy_h2d_async(
                       kv_gather_idx_host.data(),
                       static_cast<size_t>(nkv_local) * static_cast<size_t>(G) * 4u, st);
-        for (int g = 0; g < std::min(G, 8); ++g) { size_t ix = (size_t)g * (size_t)steps; rs.wy_slots[g] = ix < gdn_sidx_host.size() ? gdn_sidx_host[ix] : 0; }
+        for (int g = 0; g < std::min(G, 16); ++g) { size_t ix = (size_t)g * (size_t)steps; rs.wy_slots[g] = ix < gdn_sidx_host.size() ? gdn_sidx_host[ix] : 0; }
         if (!rs.embed_stage.copy_h2d_async(
                 embed_host.data(), static_cast<size_t>(R) * static_cast<size_t>(W) * 2u,
                 st) ||
-            !rs.rope_mat.copy_h2d_async(
-                rope_host.data(),
-                static_cast<size_t>(R) * static_cast<size_t>(hd_q) *
-                    static_cast<size_t>(hd_q) * 2u,
-                st) ||
+            !rs.rope_cs.copy_h2d_async(rope_cs_host.data(),
+                                       static_cast<size_t>(R) * 64u * 2u, st) ||
+            (!(qm_fused_env_enabled() && G_q == 8 && nkv_local == 1 && hd_q == 256 &&
+               rope_dim == 64) &&
+             !rs.rope_mat.copy_h2d_async(
+                 rope_host.data(),
+                 static_cast<size_t>(R) * static_cast<size_t>(hd_q) *
+                     static_cast<size_t>(hd_q) * 2u,
+                 st)) ||
             (!(G == 1 && nkv_local == 1 && steps >= 32) &&
              (static_cast<size_t>(R) * static_cast<size_t>(G_q) *
                   static_cast<size_t>(Sm_eff) <= attn_mask_host.size()) &&
@@ -7414,8 +7950,7 @@ void DeviceQwen4Executor::Impl::run_rows(const std::vector<int>& slotv, int step
             fail(rs, "rows ple staging h2d");
             return;
         }
-        if (alt_mode &&
-            !rs.group_slots_i32.copy_h2d_async(group_slots_host.data(),
+        if (!rs.group_slots_i32.copy_h2d_async(group_slots_host.data(),
                                                static_cast<size_t>(G) * 4u, st)) {
             fail(rs, "rows group slots staging h2d");
             return;
@@ -7979,7 +8514,14 @@ void DeviceQwen4Executor::Impl::run_batch_forward(const std::vector<int>& ids, i
             fail(rs, "staging embed h2d T");
             return;
         }
-        if (!rs.rope_mat.copy_h2d_async(
+        if (!rs.rope_cs.copy_h2d_async(rope_cs_host.data(),
+                                       static_cast<size_t>(Tb) * 64u * 2u, st)) {
+            fail(rs, "staging rope_cs h2d T");
+            return;
+        }
+        if (!(qm_fused_env_enabled() && G_q == 8 && nkv_local == 1 && hd_q == 256 &&
+              rope_dim == 64) &&
+            !rs.rope_mat.copy_h2d_async(
                 rope_host.data(),
                 static_cast<size_t>(Tb) * static_cast<size_t>(hd_q) *
                     static_cast<size_t>(hd_q) * 2u,
@@ -8901,6 +9443,253 @@ void DeviceQwen4Executor::clear_slot_embed_overrides(int slot) {
     if (slot < 0 || slot >= im.slots) return;
     im.slot_embed_ov_data[static_cast<size_t>(slot)].clear();
     im.slot_embed_ov_map[static_cast<size_t>(slot)].clear();
+}
+
+std::string DeviceQwen4Executor::state_fingerprint() const {
+    if (!impl_ || !impl_->ok_flag) return "";
+    const Impl& im = *impl_;
+    const char* pc = std::getenv("PROTO_MOE_W4_PERCHAN");
+    const bool perchan = (pc && pc[0] == '1');
+    return "qwen4_tp" + std::to_string(im.world) +
+           "_H" + std::to_string(im.H) +
+           "_L" + std::to_string(im.text_layers) +
+           "_kv" + std::string(im.ranks[0] && im.ranks[0]->kv_i8 ? "i8" : "f16") +
+           "_pc" + (perchan ? "1" : "0");
+}
+
+bool DeviceQwen4Executor::save_slot_snapshot(int slot, SlotStateSnapshot& out, bool include_mtp) {
+    if (!impl_ || !impl_->ok_flag) return false;
+    Impl& im = *impl_;
+    if (slot < 0 || slot >= im.slots) return false;
+    const int slen = im.slot_seq_len[static_cast<size_t>(slot)];
+    if (slen <= 0 || slen > im.max_seq) return false;
+    out = SlotStateSnapshot{};
+    out.seq_len = slen;
+    out.kv_i8 = im.ranks[0] && im.ranks[0]->kv_i8;
+    out.has_mtp = include_mtp && im.ranks[0] && im.ranks[0]->mtp;
+    out.fingerprint = state_fingerprint();
+    out.token_ids = im.slot_seq_ids[static_cast<size_t>(slot)];
+    if (static_cast<int>(out.token_ids.size()) > slen) out.token_ids.resize(static_cast<size_t>(slen));
+    out.ranks.resize(static_cast<size_t>(im.world));
+
+    bool ok = true;
+    im.tp.run_all([&](int r) {
+        RankState& rs = *im.ranks[r];
+        if (rs.err) { ok = false; return; }
+        aclrtStream st = im.tp.stream(r);
+        if (aclrtSynchronizeStream(st) != ACL_SUCCESS) { ok = false; return; }
+        auto& rb = out.ranks[static_cast<size_t>(r)];
+        const size_t gconv_b = static_cast<size_t>(4) * static_cast<size_t>(rs.C_conv_l) * 2u;
+        const size_t gdn_b = static_cast<size_t>(rs.nv_l) * static_cast<size_t>(rs.dh) * static_cast<size_t>(rs.dh) * 2u;
+        rb.gconv.resize(static_cast<size_t>(rs.n_gdn) * gconv_b);
+        rb.gdn.resize(static_cast<size_t>(rs.n_gdn) * gdn_b);
+        for (int g = 0; g < rs.n_gdn; ++g) {
+            const void* src_c = static_cast<const uint8_t*>(rs.gconv_state[static_cast<size_t>(g)].ptr()) +
+                                static_cast<size_t>(slot) * gconv_b;
+            const void* src_d = static_cast<const uint8_t*>(rs.gdn_state[static_cast<size_t>(g)].ptr()) +
+                                static_cast<size_t>(slot) * gdn_b;
+            if (aclrtMemcpyAsync(rb.gconv.data() + static_cast<size_t>(g) * gconv_b, gconv_b, src_c, gconv_b,
+                                 ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS ||
+                aclrtMemcpyAsync(rb.gdn.data() + static_cast<size_t>(g) * gdn_b, gdn_b, src_d, gdn_b,
+                                 ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS) {
+                ok = false; return;
+            }
+        }
+        if (im.ple_enabled && rs.moe_w4a8) {
+            const size_t ple_b = static_cast<size_t>(im.ple_hist_len) * static_cast<size_t>(im.W) * 4u;
+            rb.ple_hist.resize(ple_b);
+            const void* src_p = static_cast<const uint8_t*>(rs.ple_d_hist.ptr()) +
+                                static_cast<size_t>(slot) * ple_b;
+            if (aclrtMemcpyAsync(rb.ple_hist.data(), ple_b, src_p, ple_b,
+                                 ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS) {
+                ok = false; return;
+            }
+        }
+        const size_t elem_sz = rs.kv_i8 ? 1u : 2u;
+        const size_t kv_slice_b = static_cast<size_t>(slen) * static_cast<size_t>(rs.hd_q) * elem_sz;
+        const size_t kv_sc_b = static_cast<size_t>(slen) * 2u;
+        const size_t n_heads_tot = static_cast<size_t>(rs.n_qsa) * static_cast<size_t>(rs.nkv_l);
+        rb.kv_k.resize(n_heads_tot * kv_slice_b);
+        rb.kv_v.resize(n_heads_tot * kv_slice_b);
+        if (rs.kv_i8) {
+            rb.kv_ks.resize(n_heads_tot * kv_sc_b);
+            rb.kv_vs.resize(n_heads_tot * kv_sc_b);
+        }
+        size_t hi = 0;
+        for (int q = 0; q < rs.n_qsa; ++q) {
+            for (int lkh = 0; lkh < rs.nkv_l; ++lkh, ++hi) {
+                const size_t off_tok = (static_cast<size_t>(lkh) * static_cast<size_t>(rs.slots) +
+                                        static_cast<size_t>(slot)) * static_cast<size_t>(rs.max_seq);
+                const void* pk = static_cast<const uint8_t*>(rs.kv_k[static_cast<size_t>(q)].ptr()) +
+                                 off_tok * static_cast<size_t>(rs.hd_q) * elem_sz;
+                const void* pv = static_cast<const uint8_t*>(rs.kv_v[static_cast<size_t>(q)].ptr()) +
+                                 off_tok * static_cast<size_t>(rs.hd_q) * elem_sz;
+                if (aclrtMemcpyAsync(rb.kv_k.data() + hi * kv_slice_b, kv_slice_b, pk, kv_slice_b,
+                                     ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS ||
+                    aclrtMemcpyAsync(rb.kv_v.data() + hi * kv_slice_b, kv_slice_b, pv, kv_slice_b,
+                                     ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS) {
+                    ok = false; return;
+                }
+                if (rs.kv_i8) {
+                    const void* pks = static_cast<const uint8_t*>(rs.kv_ks[static_cast<size_t>(q)].ptr()) + off_tok * 2u;
+                    const void* pvs = static_cast<const uint8_t*>(rs.kv_vs[static_cast<size_t>(q)].ptr()) + off_tok * 2u;
+                    if (aclrtMemcpyAsync(rb.kv_ks.data() + hi * kv_sc_b, kv_sc_b, pks, kv_sc_b,
+                                         ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS ||
+                        aclrtMemcpyAsync(rb.kv_vs.data() + hi * kv_sc_b, kv_sc_b, pvs, kv_sc_b,
+                                         ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS) {
+                        ok = false; return;
+                    }
+                }
+            }
+        }
+        if (out.has_mtp && rs.mtp) {
+            const size_t mtp_heads = static_cast<size_t>(rs.nkv_l);
+            rb.mtp_kv_k.resize(mtp_heads * kv_slice_b);
+            rb.mtp_kv_v.resize(mtp_heads * kv_slice_b);
+            if (rs.kv_i8) {
+                rb.mtp_kv_ks.resize(mtp_heads * kv_sc_b);
+                rb.mtp_kv_vs.resize(mtp_heads * kv_sc_b);
+            }
+            for (int lkh = 0; lkh < rs.nkv_l; ++lkh) {
+                const size_t off_tok = (static_cast<size_t>(lkh) * static_cast<size_t>(rs.slots) +
+                                        static_cast<size_t>(slot)) * static_cast<size_t>(rs.max_seq);
+                const void* pk = static_cast<const uint8_t*>(rs.mtp_kv_k.ptr()) +
+                                 off_tok * static_cast<size_t>(rs.hd_q) * elem_sz;
+                const void* pv = static_cast<const uint8_t*>(rs.mtp_kv_v.ptr()) +
+                                 off_tok * static_cast<size_t>(rs.hd_q) * elem_sz;
+                if (aclrtMemcpyAsync(rb.mtp_kv_k.data() + static_cast<size_t>(lkh) * kv_slice_b, kv_slice_b, pk, kv_slice_b,
+                                     ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS ||
+                    aclrtMemcpyAsync(rb.mtp_kv_v.data() + static_cast<size_t>(lkh) * kv_slice_b, kv_slice_b, pv, kv_slice_b,
+                                     ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS) {
+                    ok = false; return;
+                }
+                if (rs.kv_i8) {
+                    const void* pks = static_cast<const uint8_t*>(rs.mtp_kv_ks.ptr()) + off_tok * 2u;
+                    const void* pvs = static_cast<const uint8_t*>(rs.mtp_kv_vs.ptr()) + off_tok * 2u;
+                    if (aclrtMemcpyAsync(rb.mtp_kv_ks.data() + static_cast<size_t>(lkh) * kv_sc_b, kv_sc_b, pks, kv_sc_b,
+                                         ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS ||
+                        aclrtMemcpyAsync(rb.mtp_kv_vs.data() + static_cast<size_t>(lkh) * kv_sc_b, kv_sc_b, pvs, kv_sc_b,
+                                         ACL_MEMCPY_DEVICE_TO_HOST, st) != ACL_SUCCESS) {
+                        ok = false; return;
+                    }
+                }
+            }
+        }
+        if (aclrtSynchronizeStream(st) != ACL_SUCCESS) ok = false;
+    });
+    return ok;
+}
+
+bool DeviceQwen4Executor::restore_slot_snapshot(int slot, const SlotStateSnapshot& snap) {
+    if (!impl_ || !impl_->ok_flag) return false;
+    Impl& im = *impl_;
+    if (slot < 0 || slot >= im.slots) return false;
+    if (snap.seq_len <= 0 || snap.seq_len > im.max_seq) return false;
+    if (snap.fingerprint != state_fingerprint()) return false;
+    if (static_cast<int>(snap.ranks.size()) != im.world) return false;
+
+    const int slen = snap.seq_len;
+    bool ok = true;
+    im.tp.run_all([&](int r) {
+        RankState& rs = *im.ranks[r];
+        if (rs.err) { ok = false; return; }
+        aclrtStream st = im.tp.stream(r);
+        const auto& rb = snap.ranks[static_cast<size_t>(r)];
+        const size_t gconv_b = static_cast<size_t>(4) * static_cast<size_t>(rs.C_conv_l) * 2u;
+        const size_t gdn_b = static_cast<size_t>(rs.nv_l) * static_cast<size_t>(rs.dh) * static_cast<size_t>(rs.dh) * 2u;
+        if (rb.gconv.size() != static_cast<size_t>(rs.n_gdn) * gconv_b ||
+            rb.gdn.size() != static_cast<size_t>(rs.n_gdn) * gdn_b) {
+            ok = false; return;
+        }
+        for (int g = 0; g < rs.n_gdn; ++g) {
+            void* dst_c = static_cast<uint8_t*>(rs.gconv_state[static_cast<size_t>(g)].ptr()) +
+                          static_cast<size_t>(slot) * gconv_b;
+            void* dst_d = static_cast<uint8_t*>(rs.gdn_state[static_cast<size_t>(g)].ptr()) +
+                          static_cast<size_t>(slot) * gdn_b;
+            if (aclrtMemcpyAsync(dst_c, gconv_b, rb.gconv.data() + static_cast<size_t>(g) * gconv_b, gconv_b,
+                                 ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS ||
+                aclrtMemcpyAsync(dst_d, gdn_b, rb.gdn.data() + static_cast<size_t>(g) * gdn_b, gdn_b,
+                                 ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS) {
+                ok = false; return;
+            }
+        }
+        if (im.ple_enabled && rs.moe_w4a8) {
+            const size_t ple_b = static_cast<size_t>(im.ple_hist_len) * static_cast<size_t>(im.W) * 4u;
+            if (rb.ple_hist.size() != ple_b) { ok = false; return; }
+            void* dst_p = static_cast<uint8_t*>(rs.ple_d_hist.ptr()) + static_cast<size_t>(slot) * ple_b;
+            if (aclrtMemcpyAsync(dst_p, ple_b, rb.ple_hist.data(), ple_b,
+                                 ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS) {
+                ok = false; return;
+            }
+        }
+        const size_t elem_sz = rs.kv_i8 ? 1u : 2u;
+        const size_t kv_slice_b = static_cast<size_t>(slen) * static_cast<size_t>(rs.hd_q) * elem_sz;
+        const size_t kv_sc_b = static_cast<size_t>(slen) * 2u;
+        const size_t n_heads_tot = static_cast<size_t>(rs.n_qsa) * static_cast<size_t>(rs.nkv_l);
+        if (rb.kv_k.size() != n_heads_tot * kv_slice_b || rb.kv_v.size() != n_heads_tot * kv_slice_b) {
+            ok = false; return;
+        }
+        size_t hi = 0;
+        for (int q = 0; q < rs.n_qsa; ++q) {
+            for (int lkh = 0; lkh < rs.nkv_l; ++lkh, ++hi) {
+                const size_t off_tok = (static_cast<size_t>(lkh) * static_cast<size_t>(rs.slots) +
+                                        static_cast<size_t>(slot)) * static_cast<size_t>(rs.max_seq);
+                void* pk = static_cast<uint8_t*>(rs.kv_k[static_cast<size_t>(q)].ptr()) +
+                           off_tok * static_cast<size_t>(rs.hd_q) * elem_sz;
+                void* pv = static_cast<uint8_t*>(rs.kv_v[static_cast<size_t>(q)].ptr()) +
+                           off_tok * static_cast<size_t>(rs.hd_q) * elem_sz;
+                if (aclrtMemcpyAsync(pk, kv_slice_b, rb.kv_k.data() + hi * kv_slice_b, kv_slice_b,
+                                     ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS ||
+                    aclrtMemcpyAsync(pv, kv_slice_b, rb.kv_v.data() + hi * kv_slice_b, kv_slice_b,
+                                     ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS) {
+                    ok = false; return;
+                }
+                if (rs.kv_i8) {
+                    void* pks = static_cast<uint8_t*>(rs.kv_ks[static_cast<size_t>(q)].ptr()) + off_tok * 2u;
+                    void* pvs = static_cast<uint8_t*>(rs.kv_vs[static_cast<size_t>(q)].ptr()) + off_tok * 2u;
+                    if (aclrtMemcpyAsync(pks, kv_sc_b, rb.kv_ks.data() + hi * kv_sc_b, kv_sc_b,
+                                         ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS ||
+                        aclrtMemcpyAsync(pvs, kv_sc_b, rb.kv_vs.data() + hi * kv_sc_b, kv_sc_b,
+                                         ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS) {
+                        ok = false; return;
+                    }
+                }
+            }
+        }
+        if (snap.has_mtp && rs.mtp && rb.mtp_kv_k.size() == static_cast<size_t>(rs.nkv_l) * kv_slice_b) {
+            for (int lkh = 0; lkh < rs.nkv_l; ++lkh) {
+                const size_t off_tok = (static_cast<size_t>(lkh) * static_cast<size_t>(rs.slots) +
+                                        static_cast<size_t>(slot)) * static_cast<size_t>(rs.max_seq);
+                void* pk = static_cast<uint8_t*>(rs.mtp_kv_k.ptr()) +
+                           off_tok * static_cast<size_t>(rs.hd_q) * elem_sz;
+                void* pv = static_cast<uint8_t*>(rs.mtp_kv_v.ptr()) +
+                           off_tok * static_cast<size_t>(rs.hd_q) * elem_sz;
+                if (aclrtMemcpyAsync(pk, kv_slice_b, rb.mtp_kv_k.data() + static_cast<size_t>(lkh) * kv_slice_b, kv_slice_b,
+                                     ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS ||
+                    aclrtMemcpyAsync(pv, kv_slice_b, rb.mtp_kv_v.data() + static_cast<size_t>(lkh) * kv_slice_b, kv_slice_b,
+                                     ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS) {
+                    ok = false; return;
+                }
+                if (rs.kv_i8) {
+                    void* pks = static_cast<uint8_t*>(rs.mtp_kv_ks.ptr()) + off_tok * 2u;
+                    void* pvs = static_cast<uint8_t*>(rs.mtp_kv_vs.ptr()) + off_tok * 2u;
+                    if (aclrtMemcpyAsync(pks, kv_sc_b, rb.mtp_kv_ks.data() + static_cast<size_t>(lkh) * kv_sc_b, kv_sc_b,
+                                         ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS ||
+                        aclrtMemcpyAsync(pvs, kv_sc_b, rb.mtp_kv_vs.data() + static_cast<size_t>(lkh) * kv_sc_b, kv_sc_b,
+                                         ACL_MEMCPY_HOST_TO_DEVICE, st) != ACL_SUCCESS) {
+                        ok = false; return;
+                    }
+                }
+            }
+        }
+        if (aclrtSynchronizeStream(st) != ACL_SUCCESS) ok = false;
+    });
+    if (!ok) return false;
+    im.slot_seq_len[static_cast<size_t>(slot)] = slen;
+    im.slot_seq_ids[static_cast<size_t>(slot)] = snap.token_ids;
+    im.slot_embed_ov_data[static_cast<size_t>(slot)].clear();
+    im.slot_embed_ov_map[static_cast<size_t>(slot)].clear();
+    return true;
 }
 
 std::vector<float> DeviceQwen4Executor::slot_forward_ex(int slot,
@@ -10614,6 +11403,9 @@ void DeviceQwen4Executor::verify_t2_slot0_argmax(const std::vector<int>&, int,
                                                  std::vector<float>*, std::vector<int>&) {
     throw std::runtime_error("DeviceQwen4Executor: built without PROTO_HAS_ASCEND");
 }
+std::string DeviceQwen4Executor::state_fingerprint() const { return ""; }
+bool DeviceQwen4Executor::save_slot_snapshot(int, SlotStateSnapshot&, bool) { return false; }
+bool DeviceQwen4Executor::restore_slot_snapshot(int, const SlotStateSnapshot&) { return false; }
 
 #endif  // PROTO_HAS_ASCEND
 

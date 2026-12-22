@@ -1,6 +1,84 @@
 # Baseline record — aerinfer-ascend
 
-## Phase 8 当前生产状态（2026-12-20，最终基线）
+## 2026-12-22 Round 2 深化调优记录（Prefill & 并发 Decode 专项 — W4A8 v5c 流水线 + 融合算子包 + 16 槽位解锁）
+
+> 以下内核级微基准与 35B 全量无损门禁均为同机实测通过；端到端 `aerinfer-serve` 16 槽位全矩阵压测因容器内 NPU PCIe 驱动出现内核 D 态阻塞（`devdrv_sync_non_trans_msg_send`，需宿主机侧复位 NPU）暂挂，待宿主机复位 NPU 后可直接执行 `/tmp/bench_round2.py` 与 `/tmp/start_prod_8008.sh`。
+
+### 实测内核级收益（独立探针，同机 A/B）
+
+1. **W4A8 v5c 自定义 OPP 算子升级**（`native_int4_schedule.h` + `qwen_w4_a8_int4_matmul_v310.cpp`）：
+   - **彻底修复 `MAX_ROUTES=256` AI Core 标量栈溢出（原 `361001` 异常）**：将 `ProcessRoutes` 与 `ProcessGrouped` 拆分为 `noinline` 并压缩路由索引数组为 `uint16_t` / `int32_t`（栈帧 `12.3 KB → ~3 KB`），跳过有效行冗余清零。
+   - **单次 184 / 256 路由实测（`w4a8_probe_v5` vs 2-chunk 拆分，全 `mismatches=0, maxabs=0`）**：
+     - G128 无损：`dec_gu_184` `91.6 → 84.7 ms`（**1.08×**），`dec_gu_256` `127.4 → 111.7 ms`（**1.14×，-15.7 ms**），`dec_dn_256` `46.6 → 44.5 ms`（**1.05×**）。
+     - PerChan：`dec_gu_184` `50.7 → 45.2 ms`（**1.12×**），`dec_gu_256` `63.6 → 59.4 ms`（**1.07×**），`dec_dn_256` `37.1 → 36.0 ms`。
+   - **Prefill K-group 双缓冲流水 + `ProductPair` + 64-lane 向量化 + `b1_` 跨专家双缓冲**：
+     - **严格无损 G128**：`pf_gu_16k` **`519.2 → 392.9 ms`（-126.3 ms/chunk，1.32× vs v4 / 1.91× vs 原始）**，`pf_dn_16k` `276.0 → 272.2 ms`；合计 **`795.2 → 665.1 ms`（-130.1 ms/chunk）**。
+     - **Opt-In PerChan**：`pf_gu_16k` **`214.2 → 173.4 ms`（-40.8 ms，4.34× vs 原始）**，`pf_dn_16k` 升级 `Schedule<32, 256, CHANNEL_ACCUM=true>` **`256.9 → 178.3 ms`（-78.6 ms，2.85× vs 原始）**；合计 **`471.1 → 351.7 ms`（-119.4 ms/chunk）**。
+2. **Prefill & 并发 Decode 融合算子包**（`kernels/{hc_fused,gdn_fused,qsa_moe_fused}.cpp` → `/root/llm/build-ascend310p-native/artifacts/*.o`，独立探针全部 `mism=0, maxabs=0` 逐位一致）：
+   - `moe_weighted_combine_indexed_f16`（消除 40 层 `op_index_select_rows` unpermute 5.12 GB DDR 流量）：`57.9 → 25.3 ms`（**2.29×，-32.6 ms/chunk**）。
+   - `qsa_kv_gather_i8_f16`（单遍 ping-pong 替代 6 个 ACLNN op，减少 50 个图节点）：`pf_4k_deq` `3.8 → 1.2 ms`（**3.17×**），`dec_G8_512` `3.3 → 1.0 ms`（**3.45×**），`dec_G16_512` `5.7 → 1.7 ms`（**3.35×**）。
+   - `gdn_out_norm_z_transposed_f16`（直读 WY `[16, T_wy, 128]` 消除 30×64 MB 转置）：`29.8 → 26.3 ms`（**1.13×**）。
+   - `gdn_alt_snap_f16`（8 核 ping-pong 状态快照）：`G=8` `10.4 → 9.3 ms`（**1.12×**），`G=16` `15.9 → 15.3 ms`（**1.04×**）。
+   - `hc_fused.o` v3（`hc_write_fused_f16` 纯 FP16 跳过 2×8192 Cast）：`stack=0`（逐位一致），`TB=16` `2.53×`。
+   - 证伪未合入：`moe_gather_packed_x_f16`（`19.7 vs 18.4 ms`, `0.93×`），按 A/B 门禁保持原 ACLNN 路径。
+3. **16 槽位与单轮并发 Decode 架构解锁**（`qwen4_device.h`、`qwen4_device.cpp`、`scheduler.cpp`）：
+   - `kMaxSlots = 16`、`kAltGroups = 16`、`kAltMaxSnaps = 32`、`kMaxRowsPerChunk = 32`（单轮 `quad-8` 256 路由 & 单轮 `pair-16` 256 路由，每层少 3 次算子发射，图节点再降 120+）、`valid_pair_g` 增 `G == 16`、`gdn_conv1d_alt_f16` 扩至 `G <= 16`、`advance_prefill_batch` 上限升至 16。
+4. **严格无损门禁验收（`build_wire` 全部 PASS）**：
+   - `aerinfer-ops-test` / `aerinfer-acl-test` / `aerinfer-feat-test`：全部 PASS。
+   - 35B `aerinfer-fwd-test`（TP=2 INT8 KV）：`top-1 = 11751 ' Paris'`、`T=2 inc-vs-freshfull=0 OK`、`MTP K=1/2/3 match=OK`（83.3% / 70.0% / 58.3%）。
+
+---
+
+## 2026-12-22 深度调优记录（Ascend 310P3×2，L4 融合算子 + W4A8/SwiGLU 重写 + L3 无损前缀水合）
+
+> 本节为最新权威实测基线（基于 `d7a4804` / `build_wire`，2× Ascend 310P3 + Kunpeng-920 96C + CANN 9.3.0-beta.2，`Qwen4-35B-A3B-UD-Q4_K_XL`，`--tp 2 --kv-dtype int8 --aclgraph 1 --spec-k 1 --slots 8 --max-seq 65536`，`PROTO_PREFILL_CHUNK=2048`）。所有数据均为同机同配置实测，0 ERROR；默认路径严格无损。
+
+### 端到端实测对比（基线 vs 无损默认 vs opt-in `W4A8-PerChan`）
+
+| 负载 | 冻结基线（Stage 0） | **无损默认（调优后）** | **Opt-In 有损（`PROTO_MOE_W4_PERCHAN=1`）** | 加速比（无损 / 有损） |
+|---|---:|---:|---:|---|
+| **冷 Prefill 2K** | `3088.2 ms` (`661.6 tok/s`) | **`1950.3 ms` (`1047.5 tok/s`)** | — | **1.58×** |
+| **冷 Prefill 4K** | `5928.5 ms` (`690.4 tok/s`) | **`3704.1 ms` (`1104.2 tok/s`)** | **`3030.1 ms` (`1349.8 tok/s`)** | **1.60× / 1.96×** |
+| **冷 Prefill 8K** | `11731.1 ms` (`698.4 tok/s`) | **`7254.4 ms` (`1128.1 tok/s`)** | **`5869.8 ms` (`1394.3 tok/s`)** | **1.62× / 2.00×** |
+| **冷 Prefill 32K** | `49963.6 ms` (`655.7 tok/s`) | **`32227.3 ms` (`1016.2 tok/s`)** | — | **1.55×** |
+| **冷 Prefill `c=4×4K`** | `~699 tok/s` | **`1012.1 tok/s`** | — | **1.45×** |
+| **峰值 `chunk=2048`** | `2858 ms` (`716 tok/s`) | **`1751 ms` (`1169.9 tok/s`)** | **`1422 ms` (`1440.0 tok/s`)** | **1.63× / 2.01×** |
+| **热前缀缓存 4K（Host RAM，逐位一致）** | `5928.5 ms` | **`28.1 ms`（H2D `10.1 ms`）** | — | **211.0×**（较新冷算 132.3×） |
+| **多轮部分前缀 4K System+新提问（逐位一致）** | `6365.6 ms` | **`299.5 ms`（4096/4178 命中，H2D `16.4 ms`）** | — | **21.3×** |
+| **热前缀缓存 32K（Host RAM，逐位一致）** | `49963.6 ms` | **`81.8 ms`（H2D `37.4 ms`）** | — | **610.8×**（较新冷算 393.2×） |
+| **跨重启磁盘水合 32K（逐位一致）** | `49963.6 ms` | **`400.1 ms`（H2D `37.8 ms`）** | — | **124.9×**（较新冷算 80.4×） |
+| **Decode `c=1`（math 128 tok）** | `18.90 ms` (`52.90 tok/s`) | **`16.46 ms` (`60.76 tok/s`)** | **`13.19 ms` (`75.83 tok/s`)** | **1.15× / 1.43×** |
+| **Decode `c=2`（聚合）** | `24.09 ms` (`83.03 agg`) | **`21.82 ms` (`91.65 agg`)** | — | **1.10×** |
+| **Decode `c=4`（聚合）** | `29.31 ms` (`136.48 agg`) | **`26.48 ms` (`151.08 agg`)** | **`21.58 ms` (`185.34 agg`)** | **1.11× / 1.36×** |
+| **Decode `c=8`（聚合，`quad-8`）** | `44.05 ms` (`181.59 agg`) | **`40.81 ms` (`196.02 agg`)** | **`32.27 ms` (`247.87 agg`)** | **1.08× / 1.37×** |
+| **ACLGraph 算子数（`T=5` / `quad-4` / `mtp-1`）** | `3796 / 3882 / 111` | **`2019 / 2135 / 78`** | **`2019 / 2135 / 78`** | **-46.8% / -45.0% / -29.7%** |
+
+### 核心优化项与回退开关
+
+1. **W4A8 MoE & SwiGLU 自定义 OPP 算子重写**（`/root/llm/build-ascend310p-native/community/csrc/gmm/`）：
+   - `SwiGLU-Pack-v1`：B=16 连续批路径，`pf_swp_16k` `3.305 → 0.959 ms`（**3.44×**，`mismatches=0`）。
+   - `W4A8-v3-G128`（默认严格无损）：补齐 Qwen4 TP=2 显式模板（`<16,64>`/`<16,256>`/`<64,64>`/`<32,256>`）、`Axpy` + 偏置外提，`pf_gu_16k` **1.46×**、`pf_dn_16k` **1.82×**。
+   - `W4A8-v4-PerChan`（**opt-in 有损高速档**，`PROTO_MOE_W4_PERCHAN=1`，默认 `0`）：`CHANNEL_ACCUM=true` Cube INT32 全 K 累加，`pf_gu_16k` **3.55×**、`pf_dn_16k` **1.98×**、Decode **1.76×–2.02×**；数学/代码/事实 3/3 正确。
+2. **四个自研 `dav-m200` 融合 Ascend C 内核模块**（`kernels/{hc_fused,gdn_fused,qsa_moe_fused}.cpp` → `/root/llm/build-ascend310p-native/artifacts/*.o`）：
+   - `hc_fused.o` v2（ping-pong 双缓冲，回退 `PROTO_HC_FUSED=0`）：HC `TB=2048` **2.24×**、`TB=16` **2.50×**。
+   - `gdn_fused.o` v2（直读 `qkvz_out` + `gdn_conv1d_alt_f16`，回退 `PROTO_GDN_FUSED=0`）：消除 `op_muls_v` 拷贝与 ~480 个 `quad-4/8` 图节点。
+   - `qsa_moe_fused.o`（回退 `PROTO_QM_FUSED=0`）：融合 QSA Q/K/V split + RMSNorm + **256 KB 紧凑 RoPE**（取代 512 MB H2D + 20 个 `256×256` BMM，`staging` **11.5×**，`qsa_dense` **5.05×**）、QSA gate×sigmoid、MoE 共享专家 SwiGLU、双缓冲 `moe_weighted_combine_f16`（`moe_cb` **3.08×**），并 96 核 OpenMP 并行化 `fill_ple_host`。
+3. **L3 严格无损 Host-RAM 前缀缓存与磁盘会话水合**（`include/proto/models/qwen4_device.h`、`src/models/qwen4_device.cpp`、`src/runtime/scheduler.cpp`）：
+   - 完整双卡槽位状态镜像（QSA KV + GDN conv/delta + PLE hist + MTP KV + `last_logits`/`spec_anchor`），支持精准命中、chunk=2048 边界多轮部分前缀命中与 `PROTO_HYDRATION_DIR` 原子落盘跨重启水合；回退开关 `PROTO_PREFIX_CACHE=0`，容量 `PROTO_PREFIX_CACHE_MB`（默认 32 GiB）。
+4. **已证伪 / 保持关闭项**：
+   - `PROTO_HCCL_OVERLAP=1`：ABBA 实测更慢（`2891–2902 ms` vs `2871–2876 ms`）且 `maxabs=2.316`，保持 `0`。
+   - `PROTO_SPEC_LOSSY_G=1.0`（CPU 全词表 D2H 宽松验证）：全词表 `[T, 248320]` D2H + CPU 扫描开销大于接受率收益（`16.51 ms` vs `13.19 ms`），默认关闭（`0`）。
+   - 路由 W4A8 `kMaxRowsPerChunk=32`（`>128` routes）：触发 AI Core 标量栈异常 `361001`，锁定 `kMaxRowsPerChunk=16`。
+
+### 正确性验收（默认无损配置）
+
+- `aerinfer-ops-test` / `aerinfer-acl-test` / `aerinfer-feat-test`：全部 PASS。
+- `aerinfer-fwd-test`（`PROTO_DEVICE=ascend PROTO_TP_SIZE=2 PROTO_KV_DTYPE=int8`）：`top-1 = 11751 ' Paris'`、`multi-token T=2 = 0 OK`、`MTP K=1/2/3 match=OK`（83.3% / 70.0% / 58.3%）。
+- 4K/32K Host-RAM 缓存与跨重启磁盘水合：`bit_exact=True`，0 ERROR。
+
+---
+
+## Phase 8 当前生产状态（2026-12-20，历史基线）
 
 > 本节为当前权威基线（Phase 8，T-47 独立验收 PASS）；下方保留 Phase 7/历史记录。完整报告：`docs/reports/optimization_report_phase8.md`、`t47_final_verify_phase8.md`（`docs/reports/`）。
 
