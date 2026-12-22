@@ -411,6 +411,9 @@ struct RankState {
     int mask_tile_s0[2] = {-1, -1};
     int mask_tile_scur[2] = {-1, -1};
     int mask_tile_sm[2] = {-1, -1};
+    aclrtBinHandle tail_mask_bin = nullptr;
+    aclrtFuncHandle tail_mask_fn = nullptr;
+    bool tail_mask_tried = false;
     DevMem kv_idx_i32;    // fixed staging int32 [kMaxBatch, nkv_l, 3] {head, slot, pos}
     DevMem gconv_idx_slot_i32;  // staged int32 [kMaxBatch] slot per row (conv cache idx)
     DevMem gdn_sidx_slot_i32;   // staged int32 [kMaxBatch] slot per row (GDN state idx)
@@ -6692,6 +6695,24 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
     } else if (nkv_l == 1) {
         const size_t row_mask_elems = static_cast<size_t>(Gq) * static_cast<size_t>(Sm);
         const bool mask_tiled = (sc_need > attn_mask_host.size()) || (G == 1 && steps >= 32);
+        static const bool s_env_tm = [](){const char* e=std::getenv("PROTO_QSA_TAIL_MASK");return !e||e[0]!='0';}();
+        bool use_tail_mask = false; int64_t tail_pos0 = 0;
+        if (s_env_tm && mask_tiled && G == 1 && (Sm % 16 == 0) && steps >= 32 &&
+            static_cast<int>(rows_pos_host.size()) >= steps &&
+            rows_pos_host[static_cast<size_t>(steps - 1)] - rows_pos_host[0] == steps - 1) {
+            bool cg = true; const int p0 = rows_pos_host[0];
+            for (int rr = 1; rr < steps; ++rr) if (rows_pos_host[static_cast<size_t>(rr)] != p0 + rr) { cg = false; break; }
+            if (cg) {
+                if (!rs.tail_mask_tried) {
+                    rs.tail_mask_tried = true;
+                    const char* ob = std::getenv("PROTO_QSA_TAIL_MASK_OBJ");
+                    if (!ob || !ob[0]) ob = "/root/llm/build-ascend310p-native/artifacts/qsa_tail_mask.o";
+                    if (aclrtBinaryLoadFromFile(ob, nullptr, &rs.tail_mask_bin) == ACL_SUCCESS)
+                        aclrtBinaryGetFunction(rs.tail_mask_bin, "qsa_tail_mask_f16", &rs.tail_mask_fn);
+                }
+                if (rs.tail_mask_fn) { use_tail_mask = true; tail_pos0 = p0; }
+            }
+        }
         const int tile_steps = std::max(
             1, static_cast<int>(sc_cap / row_mask_elems));
         // Pre-scale Q once out-of-place into dead q_norm_b scratch instead of
@@ -6708,7 +6729,9 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                 const int64_t qoff = (static_cast<int64_t>(g) * steps + s0) * qdim_l;
                 void* qgrp = off16(rs.q_norm_b.ptr(), qoff);
                 uint8_t* mask_g = nullptr;
-                if (mask_tiled) {
+                if (use_tail_mask) {
+                    mask_g = nullptr;
+                } else if (mask_tiled) {
                     // When the full [steps, 1, Sm] mask fits in rs.attn_mask_dev (up to 128K
                     // at chunk=512), build & upload it ONCE per group/chunk and slice per tile
                     // to avoid cache thrashing when steps > 2 * tile_steps (e.g. >32K).
@@ -6800,7 +6823,18 @@ bool DeviceQwen4Executor::Impl::qsa_forward_core_rows(RankState& rs, int r, cons
                             hd, Sm, true, ACL_FLOAT16))
                     return fail(rs, "bmm(scores rows)");
                 void* pv_p = rs.probs_f16.ptr();
-                if (mask_tiled) {
+                if (use_tail_mask) {
+                    struct TMArgs { void* s; int64_t M, Sm, Gq, pos0; };
+                    TMArgs tma{rs.scores_f16.ptr(), Mrows, static_cast<int64_t>(Sm),
+                               static_cast<int64_t>(Gq), tail_pos0 + s0};
+                    if (aclrtLaunchKernelWithHostArgs(rs.tail_mask_fn, 8, st, nullptr,
+                                                      &tma, sizeof(tma), nullptr, 0) != ACL_SUCCESS)
+                        return fail(rs, "qsa_tail_mask_f16");
+                    if (!op_softmax_last(st, ws, rs.scores_f16.ptr(), rs.scores_f16.ptr(),
+                                         {Mrows, Sm}, ACL_FLOAT16))
+                        return fail(rs, "op_softmax(scores f16)");
+                    pv_p = rs.scores_f16.ptr();
+                } else if (mask_tiled) {
                     const std::vector<int64_t> sc3 = {static_cast<int64_t>(s_cur), Gq, Sm};
                     if (!op_add_v(st, ws, nd_dense(rs.scores_f16.ptr(), sc3),
                                   nd_dense(mask_g, {static_cast<int64_t>(s_cur), 1, Sm}),
